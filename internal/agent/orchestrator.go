@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,9 +19,11 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
 	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
+	"github.com/IlucielI/computer-voice-agent/internal/observability"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
+	"github.com/IlucielI/computer-voice-agent/internal/skills"
 	"github.com/IlucielI/computer-voice-agent/internal/templates"
 	"github.com/IlucielI/computer-voice-agent/internal/ui"
 )
@@ -50,23 +53,30 @@ type ExternalToolCaller interface {
 	CallTool(ctx context.Context, serverName, toolName, argsJSON string) (string, error)
 }
 
+// SkillAutoDistiller evaluates completed workflows and distills reusable SKILL.md packs.
+type SkillAutoDistiller interface {
+	AutoDistill(ctx context.Context, instruction string, history []templates.HistoryStep) (skills.Skill, bool, error)
+}
+
 // Deps bundles the modular interfaces required by Orchestrator.
 type Deps struct {
-	Config        config.Config
-	LLM           llm.Client
-	Player        audio.Player
-	Screen        screen.Capturer
-	Accessibility screen.AccessibilityReader
-	Input         input.Controller
-	Browser       browser.Driver
-	Shell         shell.Executor
-	Memory        memory.Store
-	MCPManager    ExternalToolCaller
-	HUD           ui.HUD
-	SafetyPolicy  safety.Evaluator
-	ConfirmFunc   func(ctx context.Context, reason string) (bool, error)
-	ImmediateAck  func(ctx context.Context)
-	OnSpeakDone   func()
+	Config         config.Config
+	LLM            llm.Client
+	Player         audio.Player
+	Screen         screen.Capturer
+	Accessibility  screen.AccessibilityReader
+	Input          input.Controller
+	Browser        browser.Driver
+	Shell          shell.Executor
+	Memory         memory.Store
+	MCPManager     ExternalToolCaller
+	SkillDistiller SkillAutoDistiller
+	Logger         *observability.Logger
+	HUD            ui.HUD
+	SafetyPolicy   safety.Evaluator
+	ConfirmFunc    func(ctx context.Context, reason string) (bool, error)
+	ImmediateAck   func(ctx context.Context)
+	OnSpeakDone    func()
 }
 
 // Orchestrator executes multi-step ReAct tasks and supports instant hard-interrupt cancellation.
@@ -123,7 +133,10 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 
 	maxSteps := o.effectiveMaxSteps()
 	recalledMemories := o.recallMemories(ctx, instruction)
+	timer := observability.NewStageTimer()
 	var stepHistory []templates.HistoryStep
+	defer o.logTurnTelemetry(instruction, timer, &stepHistory)
+
 	var pendingScreenshot []byte
 	var lastScreenshot []byte
 
@@ -139,7 +152,9 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 			return err
 		}
 
+		timer.Start(constants.StagePlan)
 		raw, err := o.deps.LLM.Plan(ctx, sysPrompt, instruction, pendingScreenshot)
+		timer.Stop(constants.StagePlan)
 		if pendingScreenshot != nil {
 			lastScreenshot = pendingScreenshot
 			pendingScreenshot = nil
@@ -173,7 +188,7 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 		o.setHUD(constants.StateActing, statusMsg)
 
 		if act.Action == constants.ActionRespond || act.Action == constants.ActionDone {
-			return o.finishInstruction(ctx, instruction, act, statusMsg)
+			return o.finishInstruction(ctx, instruction, act, statusMsg, stepHistory, timer)
 		}
 
 		if deniedStep, allowed, err := o.checkSafety(ctx, step, act); err != nil {
@@ -185,7 +200,9 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 
 		o.speakProgress(ctx, act.Status)
 
+		timer.Start(constants.StageAct)
 		obs, nextScreenshot, err := o.dispatch(ctx, act)
+		timer.Stop(constants.StageAct)
 		if nextScreenshot != nil {
 			pendingScreenshot = nextScreenshot
 		}
@@ -261,16 +278,6 @@ func (o *Orchestrator) checkSafety(ctx context.Context, step int, act Action) (*
 		return nil, false, ctx.Err()
 	}
 
-	if o.deps.ConfirmFunc == nil {
-		return &templates.HistoryStep{
-			Step:        step,
-			Action:      string(act.Action),
-			Status:      act.Status,
-			Thought:     act.Thought,
-			Observation: fmt.Sprintf("action denied: confirmation required (%s) but no confirmation handler configured", decision.Reason),
-		}, false, nil
-	}
-
 	confirmed, err := o.deps.ConfirmFunc(ctx, decision.Reason)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -297,10 +304,13 @@ func (o *Orchestrator) checkSafety(ctx context.Context, step int, act Action) (*
 	return nil, true, nil
 }
 
-func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string, act Action, statusMsg string) error {
+func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string, act Action, statusMsg string, stepHistory []templates.HistoryStep, timer *observability.StageTimer) error {
 	o.cancelProgressSpeech()
 	if act.Action == constants.ActionRespond {
-		if err := o.speak(ctx, act.Text); err != nil {
+		timer.Start(constants.StageTTS)
+		err := o.speak(ctx, act.Text)
+		timer.Stop(constants.StageTTS)
+		if err != nil {
 			return err
 		}
 		if o.deps.OnSpeakDone != nil {
@@ -308,13 +318,55 @@ func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string
 		}
 		o.recordTurn(instruction, act.Text)
 		o.saveEpisodicAsync(instruction, act.Text)
+		o.autoDistillAsync(instruction, stepHistory)
 		o.setHUD(constants.StateIdle, act.Text)
 		return nil
 	}
 	o.recordTurn(instruction, statusMsg)
 	o.saveEpisodicAsync(instruction, statusMsg)
+	o.autoDistillAsync(instruction, stepHistory)
 	o.setHUD(constants.StateIdle, statusMsg)
 	return nil
+}
+
+func (o *Orchestrator) autoDistillAsync(instruction string, history []templates.HistoryStep) {
+	if o.deps.SkillDistiller == nil || len(history) == 0 {
+		return
+	}
+	distiller := o.deps.SkillDistiller
+	copied := append([]templates.HistoryStep(nil), history...)
+	o.saveWG.Add(1)
+	go func() {
+		defer o.saveWG.Done()
+		timeout := time.Duration(constants.DefaultMemorySaveTimeoutSeconds) * time.Second
+		distillCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		skill, distilled, err := distiller.AutoDistill(distillCtx, instruction, copied)
+		if err != nil {
+			if o.deps.Logger != nil {
+				o.deps.Logger.Warn("skill auto-distill failed", "instruction", instruction, "error", err)
+			}
+			return
+		}
+		if distilled && o.deps.Logger != nil {
+			o.deps.Logger.Info("skill auto-distilled", "slug", skill.Slug, "path", skill.Path)
+		}
+	}()
+}
+
+func (o *Orchestrator) logTurnTelemetry(instruction string, timer *observability.StageTimer, stepHistory *[]templates.HistoryStep) {
+	if o.deps.Logger == nil {
+		return
+	}
+	steps := 0
+	if stepHistory != nil {
+		steps = len(*stepHistory)
+	}
+	attrs := append([]slog.Attr{
+		slog.String("instruction", instruction),
+		slog.Int("steps", steps),
+	}, timer.LogAttrs()...)
+	o.deps.Logger.LogAttrs(context.Background(), slog.LevelInfo, "turn telemetry", attrs...)
 }
 
 func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, recalledMemories []string, stepHistory []templates.HistoryStep) (string, error) {
@@ -325,6 +377,7 @@ func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, rec
 		OS:           runtime.GOOS,
 		Workdir:      o.currentWorkdir(),
 		ActiveWindow: a11ySummary,
+		Persona:      skills.PersonaPrompt(o.deps.Config.Agent.Persona),
 		StepNumber:   step,
 		MaxSteps:     maxSteps,
 		Memories:     recalledMemories,

@@ -18,10 +18,13 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
 	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
+	"github.com/IlucielI/computer-voice-agent/internal/observability"
 	"github.com/IlucielI/computer-voice-agent/internal/pkg/lockfile"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
+	"github.com/IlucielI/computer-voice-agent/internal/scheduler"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
+	"github.com/IlucielI/computer-voice-agent/internal/skills"
 	"github.com/IlucielI/computer-voice-agent/internal/ui"
 )
 
@@ -61,6 +64,10 @@ type Dependencies struct {
 	Browser     browser.Driver
 	Memory      memory.Store
 	MCPManager  agent.ExternalToolCaller
+	Skills      *skills.Manager
+	Scheduler   *scheduler.Scheduler
+	Logger      *observability.Logger
+	ConfirmFunc func(ctx context.Context, reason string) (bool, error)
 	Verifier    audio.SpeakerVerifier
 	Platform    *PlatformIO
 }
@@ -70,6 +77,8 @@ type Runner struct {
 	cfg           config.Config
 	lock          *lockfile.Lock
 	orch          *agent.Orchestrator
+	bgTasks       *agent.BackgroundTaskManager
+	scheduler     *scheduler.Scheduler
 	pipeline      *audio.VoicePipeline
 	panicListener input.PanicListener
 	hud           ui.HUD
@@ -134,11 +143,32 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		return nil, err
 	}
 
+	logger := deps.Logger
+	if logger == nil {
+		if l, logErr := observability.NewLogger(deps.Config.Observability); logErr == nil {
+			logger = l
+			closers = append(closers, l)
+		}
+	}
+
 	r := &Runner{
 		cfg:       deps.Config,
 		lock:      lock,
 		ackCache:  ackCache,
 		llmClient: llmClient,
+	}
+
+	sched, err := resolveScheduler(deps, func(triggerCtx context.Context, job scheduler.Job) error {
+		r.dispatchCommand(triggerCtx, job.Instruction)
+		return nil
+	})
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	if sched != nil {
+		r.scheduler = sched
+		closers = append(closers, sched)
 	}
 
 	platform, err := resolvePlatform(deps, r.ToggleMute, r.requestShutdown)
@@ -151,6 +181,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	r.panicListener = platform.PanicListener
 	r.hud = platform.HUD
 	r.player = platform.Player
+	r.bgTasks = agent.NewBackgroundTaskManager(&hudSync{runner: r}, r.notifyBackgroundTTS)
 
 	verifier, err := resolveSpeakerVerifier(deps)
 	if err != nil {
@@ -175,21 +206,29 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	}
 	r.pipeline = pipeline
 
+	skillsMgr := deps.Skills
+	if skillsMgr == nil {
+		skillsMgr = skills.NewManager(constants.DefaultSkillsDir, llmClient, memStore)
+	}
+
 	r.orch = agent.NewOrchestrator(agent.Deps{
-		Config:        deps.Config,
-		LLM:           llmClient,
-		Player:        platform.Player,
-		Screen:        platform.Screen,
-		Accessibility: platform.Accessibility,
-		Input:         platform.Input,
-		Browser:       browserDriver,
-		Shell:         shellExec,
-		Memory:        memStore,
-		MCPManager:    mcpManager,
-		HUD:           &hudSync{runner: r},
-		SafetyPolicy:  safety.NewPolicy(deps.Config.Agent.SafetyMode),
-		ImmediateAck:  r.playImmediateAck,
-		OnSpeakDone:   func() { r.pipeline.OpenFollowUpWindow() },
+		Config:         deps.Config,
+		LLM:            llmClient,
+		Player:         platform.Player,
+		Screen:         platform.Screen,
+		Accessibility:  platform.Accessibility,
+		Input:          platform.Input,
+		Browser:        browserDriver,
+		Shell:          shellExec,
+		Memory:         memStore,
+		MCPManager:     mcpManager,
+		SkillDistiller: skillsMgr,
+		Logger:         logger,
+		HUD:            &hudSync{runner: r},
+		SafetyPolicy:   safety.NewPolicy(deps.Config.Agent.SafetyMode),
+		ConfirmFunc:    deps.ConfirmFunc,
+		ImmediateAck:   r.playImmediateAck,
+		OnSpeakDone:    func() { r.pipeline.OpenFollowUpWindow() },
 	})
 
 	return r, nil
@@ -247,7 +286,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.prewarmAckCache(runCtx)
 	}()
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 	r.startWorker(errCh, func() error {
 		return r.pipeline.Run(runCtx)
 	})
@@ -259,6 +298,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	if rh, ok := r.hud.(RunnableHUD); ok {
 		r.startWorker(errCh, func() error {
 			return rh.Run(runCtx)
+		})
+	}
+	if r.scheduler != nil {
+		r.startWorker(errCh, func() error {
+			return r.scheduler.Run(runCtx)
 		})
 	}
 
@@ -315,7 +359,13 @@ func (r *Runner) Close() error {
 	r.closed = true
 	closers := r.closers
 	lock := r.lock
+	bgTasks := r.bgTasks
 	r.mu.Unlock()
+
+	if bgTasks != nil {
+		bgTasks.CancelAll()
+		bgTasks.Wait()
+	}
 
 	errs := closeAll(closers)
 	if lock != nil {
@@ -366,6 +416,20 @@ func (r *Runner) handleInterrupt() {
 	if r.orch != nil {
 		r.orch.Interrupt()
 	}
+	if r.bgTasks != nil {
+		r.bgTasks.CancelAll()
+	}
+}
+
+func (r *Runner) notifyBackgroundTTS(ctx context.Context, text string) {
+	if r.player == nil || r.llmClient == nil || text == "" || ctx.Err() != nil {
+		return
+	}
+	audioBytes, err := r.llmClient.Speak(ctx, text, r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	_ = r.player.Play(ctx, audioBytes)
 }
 
 func (r *Runner) onPipelineStateChange(state constants.AgentState) {
@@ -498,6 +562,16 @@ func resolveSpeakerVerifier(deps Dependencies) (audio.SpeakerVerifier, error) {
 		return nil, fmt.Errorf("init voiceprint store: %w", err)
 	}
 	return audio.NewAcousticSpeakerVerifier(store, deps.Config.Audio.SpeakerVerification.Threshold), nil
+}
+
+func resolveScheduler(deps Dependencies, onTrigger scheduler.TriggerFunc) (*scheduler.Scheduler, error) {
+	if deps.Scheduler != nil {
+		return deps.Scheduler, nil
+	}
+	if !deps.Config.Scheduler.Enabled {
+		return nil, nil
+	}
+	return scheduler.NewScheduler(deps.Config.Scheduler.DBPath, onTrigger)
 }
 
 func resolvePlatform(deps Dependencies, onToggleMute, onQuit func()) (*PlatformIO, error) {

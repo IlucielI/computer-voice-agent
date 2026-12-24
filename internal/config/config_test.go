@@ -79,6 +79,15 @@ func TestLoad_MissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Agent.MemoryWindow != constants.DefaultMemoryWindow {
 		t.Errorf("expected default memory_window %d, got %d", constants.DefaultMemoryWindow, cfg.Agent.MemoryWindow)
 	}
+	if cfg.Agent.Persona != constants.DefaultPersona {
+		t.Errorf("expected default persona %q, got %q", constants.DefaultPersona, cfg.Agent.Persona)
+	}
+	if cfg.Scheduler.Enabled {
+		t.Errorf("expected default scheduler.enabled false, got true")
+	}
+	if cfg.Scheduler.DBPath != constants.DefaultSchedulerDBPath {
+		t.Errorf("expected default scheduler.db_path %q, got %q", constants.DefaultSchedulerDBPath, cfg.Scheduler.DBPath)
+	}
 	if cfg.Browser.CDPPort != constants.DefaultCDPPort {
 		t.Errorf("expected default cdp_port %d, got %d", constants.DefaultCDPPort, cfg.Browser.CDPPort)
 	}

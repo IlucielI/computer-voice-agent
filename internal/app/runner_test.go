@@ -13,6 +13,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/audio"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/scheduler"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/ui"
 )
@@ -140,6 +141,7 @@ func newTestRunnerDeps(t *testing.T, llmClient *mockLLM, panicListener *mockPani
 	t.Helper()
 	cfg := config.Default()
 	cfg.Audio.AckPhrases = []string{"Oke siap"}
+	cfg.Observability.LogDir = t.TempDir()
 	hud := ui.NewConsoleHUD(nil)
 
 	return Dependencies{
@@ -268,4 +270,80 @@ func TestRunner_PrewarmAckCacheNonFatal(t *testing.T) {
 
 	// ImmediateAck should still fall back to local chime without error.
 	runner.playImmediateAck(context.Background())
+}
+
+func TestRunner_SchedulerAndBackgroundTasksLifecycle(t *testing.T) {
+	triggeredCh := make(chan string, 1)
+	sched, err := scheduler.NewScheduler(
+		":memory:",
+		func(_ context.Context, job scheduler.Job) error {
+			select {
+			case triggeredCh <- job.Instruction:
+			default:
+			}
+			return nil
+		},
+		scheduler.WithTickInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	if _, err := sched.AddOneShot(context.Background(), "due-job", "check status", time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("AddOneShot: %v", err)
+	}
+
+	llmClient := &mockLLM{}
+	deps, _ := newTestRunnerDeps(t, llmClient, &mockPanicListener{}, &mockBrowser{}, &mockCloser{})
+	deps.Scheduler = sched
+
+	runner, err := NewRunner(deps)
+	if err != nil {
+		t.Fatalf("NewRunner failed: %v", err)
+	}
+
+	bgStarted := make(chan struct{})
+	bgCanceled := make(chan struct{})
+	runner.bgTasks.Spawn(context.Background(), "long-job", func(taskCtx context.Context) error {
+		close(bgStarted)
+		<-taskCtx.Done()
+		close(bgCanceled)
+		return taskCtx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runner.Run(ctx)
+	}()
+
+	select {
+	case got := <-triggeredCh:
+		if got != "check status" {
+			t.Fatalf("expected triggered instruction %q, got %q", "check status", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scheduled job to trigger")
+	}
+
+	<-bgStarted
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Runner.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Runner.Run shutdown")
+	}
+
+	select {
+	case <-bgCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background task to be canceled on shutdown")
+	}
+
+	if _, err := sched.ListJobs(context.Background()); err == nil {
+		t.Fatal("expected scheduler DB to be closed on Runner shutdown")
+	}
 }

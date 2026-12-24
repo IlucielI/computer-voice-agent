@@ -46,7 +46,10 @@ func main() {
 		logger.Info("starting agent", "model", cfg.LLM.Model, "safety_mode", cfg.Agent.SafetyMode)
 	}
 
-	runner, err := app.NewRunner(app.Dependencies{Config: cfg})
+	runner, err := app.NewRunner(app.Dependencies{
+		Config: cfg,
+		Logger: logger,
+	})
 	if err != nil {
 		if logger != nil {
 			logger.Error("startup error", "error", err)
