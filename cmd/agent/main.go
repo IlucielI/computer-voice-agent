@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/cli"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/mcpserver"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/observability"
 )
@@ -73,8 +75,7 @@ func runSubcommand(cmd string, args []string) int {
 	case "skill":
 		return runSkill(args)
 	case "mcp":
-		fmt.Println(constants.AppName + ": MCP server mode (roadmap)")
-		return 0
+		return runMCP(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, skill, mcp)\n", cmd)
 		return 1
@@ -177,6 +178,43 @@ func runSkill(args []string) int {
 	}
 	for _, s := range imported {
 		fmt.Printf("Added skill %q -> %s\n", s.Slug, s.Path)
+	}
+	return 0
+}
+
+func runMCP(args []string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config file")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	resolvedPath := *cfgPath
+	if resolvedPath == "" {
+		var err error
+		resolvedPath, err = config.DefaultPath()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config path error: %v\n", err)
+			return 1
+		}
+	}
+
+	cfg, err := config.Load(resolvedPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config load error: %v\n", err)
+		return 1
+	}
+
+	deps, cleanup := app.NewMCPDeps(cfg)
+	defer cleanup()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := mcpserver.NewServer(deps)
+	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
+		return 1
 	}
 	return 0
 }

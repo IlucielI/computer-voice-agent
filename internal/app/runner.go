@@ -16,6 +16,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/pkg/lockfile"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
@@ -59,6 +60,7 @@ type Dependencies struct {
 	Shell       shell.Executor
 	Browser     browser.Driver
 	Memory      memory.Store
+	MCPManager  agent.ExternalToolCaller
 	Verifier    audio.SpeakerVerifier
 	Platform    *PlatformIO
 }
@@ -117,6 +119,15 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		closers = append(closers, memStore)
 	}
 
+	mcpManager, err := resolveMCPManager(deps)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	if c, ok := mcpManager.(io.Closer); ok && deps.MCPManager == nil {
+		closers = append(closers, c)
+	}
+
 	ackCache, err := resolveAckCache(deps.AckCacheDir)
 	if err != nil {
 		cleanupOnErr()
@@ -173,6 +184,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		Browser:       browserDriver,
 		Shell:         shellExec,
 		Memory:        memStore,
+		MCPManager:    mcpManager,
 		HUD:           &hudSync{runner: r},
 		SafetyPolicy:  safety.NewPolicy(deps.Config.Agent.SafetyMode),
 		ImmediateAck:  r.playImmediateAck,
@@ -194,6 +206,30 @@ func resolveMemoryStore(deps Dependencies, llmClient llm.Client) (memory.Store, 
 		return nil, fmt.Errorf("memory enabled but llm client does not implement Embedder")
 	}
 	return memory.NewSQLiteStore(deps.Config.Memory.DBPath, embedder)
+}
+
+func resolveMCPManager(deps Dependencies) (agent.ExternalToolCaller, error) {
+	if deps.MCPManager != nil {
+		return deps.MCPManager, nil
+	}
+	hasEnabled := false
+	for _, srv := range deps.Config.MCPServers {
+		if srv.Enabled {
+			hasEnabled = true
+			break
+		}
+	}
+	if !hasEnabled {
+		return nil, nil
+	}
+
+	mgr := mcpclient.NewManager()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(constants.DefaultMCPCallTimeoutSeconds)*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx, deps.Config.MCPServers); err != nil {
+		return nil, fmt.Errorf("start mcp client manager: %w", err)
+	}
+	return mgr, nil
 }
 
 // Run starts the voice pipeline, global hotkey listener, and HUD until ctx is canceled or a fatal error occurs.

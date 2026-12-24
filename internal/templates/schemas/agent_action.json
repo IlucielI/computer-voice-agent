@@ -25,6 +25,7 @@
         "browser_click",
         "browser_type",
         "observe_screen",
+        "mcp_tool",
         "wait",
         "respond",
         "done"
@@ -71,6 +72,18 @@
         "type": "string"
       },
       "description": "Key combination for hotkey action"
+    },
+    "server": {
+      "type": "string",
+      "description": "Target external MCP server name for mcp_tool"
+    },
+    "tool": {
+      "type": "string",
+      "description": "Target external MCP tool name for mcp_tool"
+    },
+    "arguments": {
+      "type": "string",
+      "description": "JSON-encoded arguments object for mcp_tool"
     }
   }
 }

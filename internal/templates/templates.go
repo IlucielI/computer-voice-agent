@@ -37,6 +37,7 @@ type AgentSystemData struct {
 	StepNumber   int
 	MaxSteps     int
 	Memories     []string
+	MCPTools     []string
 	History      []HistoryStep
 }
 

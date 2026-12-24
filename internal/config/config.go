@@ -94,6 +94,16 @@ type MemoryConfig struct {
 	MaxDistance float64 `yaml:"max_distance"`
 }
 
+// MCPServerConfig configures an external MCP server connection.
+type MCPServerConfig struct {
+	Name    string            `yaml:"name"`
+	Command string            `yaml:"command"`
+	Args    []string          `yaml:"args"`
+	Env     map[string]string `yaml:"env"`
+	URL     string            `yaml:"url"`
+	Enabled bool              `yaml:"enabled"`
+}
+
 // Config is the root local configuration loaded from ~/.config/computer-voice-agent/config.yaml.
 type Config struct {
 	LLM           ProviderConfig      `yaml:"llm"`
@@ -102,6 +112,7 @@ type Config struct {
 	Browser       BrowserConfig       `yaml:"browser"`
 	Observability ObservabilityConfig `yaml:"observability"`
 	Memory        MemoryConfig        `yaml:"memory"`
+	MCPServers    []MCPServerConfig   `yaml:"mcp_servers"`
 }
 
 // Default returns sensible baseline defaults for local execution.
