@@ -70,11 +70,13 @@ func runSubcommand(cmd string, args []string) int {
 		return runDoctor(args)
 	case "memory":
 		return runMemory(args)
+	case "skill":
+		return runSkill(args)
 	case "mcp":
 		fmt.Println(constants.AppName + ": MCP server mode (roadmap)")
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, mcp)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, skill, mcp)\n", cmd)
 		return 1
 	}
 }
@@ -149,5 +151,32 @@ func runMemory(args []string) int {
 		return 1
 	}
 	fmt.Println("Memory cleared.")
+	return 0
+}
+
+func runSkill(args []string) int {
+	if len(args) < 2 || args[0] != "add" {
+		fmt.Fprintf(os.Stderr, "usage: %s skill add [--config <path>] <git-url|path>\n", constants.AppName)
+		return 1
+	}
+
+	fs := flag.NewFlagSet("skill add", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 1
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(os.Stderr, "usage: %s skill add [--config <path>] <git-url|path>\n", constants.AppName)
+		return 1
+	}
+
+	imported, err := cli.AddSkill(context.Background(), *cfgPath, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "skill add error: %v\n", err)
+		return 1
+	}
+	for _, s := range imported {
+		fmt.Printf("Added skill %q -> %s\n", s.Slug, s.Path)
+	}
 	return 0
 }
