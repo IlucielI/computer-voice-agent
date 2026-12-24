@@ -628,3 +628,21 @@ func TestVoicePipeline_DebugLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizePCMForSTT(t *testing.T) {
+	pcm := make([]byte, 8)
+	binary.LittleEndian.PutUint16(pcm[0:2], uint16(1000))
+	binary.LittleEndian.PutUint16(pcm[2:4], uint16(0xFC18)) // -1000
+
+	norm, peak, _, gain := normalizePCMForSTT(pcm)
+	if peak != 1000 {
+		t.Fatalf("expected peak 1000, got %d", peak)
+	}
+	if gain <= 1.0 {
+		t.Fatalf("expected gain > 1.0 for quiet pcm, got %.2f", gain)
+	}
+	boosted := int16(binary.LittleEndian.Uint16(norm[0:2])) // #nosec G115 -- test sample
+	if boosted < 15000 {
+		t.Fatalf("expected boosted sample >= 15000, got %d", boosted)
+	}
+}
