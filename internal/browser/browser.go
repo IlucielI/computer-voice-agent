@@ -9,3 +9,8 @@ type Driver interface {
 	Click(ctx context.Context, selector string) error
 	Type(ctx context.Context, selector, text string) error
 }
+
+// TextExtractor optionally extracts visible text from a DOM element matching selector.
+type TextExtractor interface {
+	ExtractText(ctx context.Context, selector string) (string, error)
+}
