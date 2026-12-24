@@ -168,7 +168,7 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 		}
 
 		var act Action
-		if err := json.Unmarshal([]byte(raw), &act); err != nil {
+		if err := decodeActionJSON(raw, &act); err != nil {
 			if step == maxSteps {
 				o.speakError(ctx, err)
 				return fmt.Errorf("decode action: %w", err)
@@ -716,4 +716,14 @@ func (o *Orchestrator) setHUD(state constants.AgentState, msg string) {
 	if o.deps.HUD != nil {
 		o.deps.HUD.SetState(state, msg)
 	}
+}
+
+func decodeActionJSON(raw string, out *Action) error {
+	trimmed := strings.TrimSpace(raw)
+	if start := strings.IndexByte(trimmed, '{'); start >= 0 {
+		if end := strings.LastIndexByte(trimmed, '}'); end > start {
+			trimmed = trimmed[start : end+1]
+		}
+	}
+	return json.Unmarshal([]byte(trimmed), out)
 }

@@ -151,7 +151,7 @@ const (
 	AudioBitsPerSample       = 16
 	AudioFrameDurationMs     = 20
 	AudioFrameBytes          = 640
-	DefaultVADMode           = 2
+	DefaultVADMode           = 1
 	DefaultVADHangoverFrames = 15
 	DefaultTTSCacheDir       = "tts"
 	DefaultSpeakerThreshold  = 0.60
