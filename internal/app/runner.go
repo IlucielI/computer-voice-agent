@@ -1,0 +1,439 @@
+// Package app wires all subsystems into the desktop voice agent lifecycle.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/IlucielI/computer-voice-agent/internal/agent"
+	"github.com/IlucielI/computer-voice-agent/internal/audio"
+	"github.com/IlucielI/computer-voice-agent/internal/browser"
+	"github.com/IlucielI/computer-voice-agent/internal/config"
+	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/input"
+	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/pkg/lockfile"
+	"github.com/IlucielI/computer-voice-agent/internal/screen"
+	"github.com/IlucielI/computer-voice-agent/internal/shell"
+	"github.com/IlucielI/computer-voice-agent/internal/ui"
+)
+
+const ackPrewarmTimeout = 5 * time.Second
+
+// MuteAwarePanicListener extends input.PanicListener with a mute-toggle hotkey callback.
+type MuteAwarePanicListener interface {
+	ListenWithMute(ctx context.Context, onPanic, onMute func()) error
+}
+
+// RunnableHUD is an optional interface for HUD implementations that own an event loop.
+type RunnableHUD interface {
+	ui.HUD
+	Run(ctx context.Context) error
+}
+
+// PlatformIO bundles OS-specific screen, input, audio, and UI implementations.
+type PlatformIO struct {
+	Screen        screen.Capturer
+	Accessibility screen.AccessibilityReader
+	Input         input.Controller
+	PanicListener input.PanicListener
+	Recorder      audio.Recorder
+	Player        audio.Player
+	VAD           audio.VAD
+	HUD           ui.HUD
+	Closers       []io.Closer
+}
+
+// Dependencies configures Runner; nil fields are initialized with production implementations.
+type Dependencies struct {
+	Config      config.Config
+	LockPath    string
+	AckCacheDir string
+	LLM         llm.Client
+	Shell       shell.Executor
+	Browser     browser.Driver
+	Verifier    audio.SpeakerVerifier
+	Platform    *PlatformIO
+}
+
+// Runner owns the full lifecycle of the desktop voice agent.
+type Runner struct {
+	cfg           config.Config
+	lock          *lockfile.Lock
+	orch          *agent.Orchestrator
+	pipeline      *audio.VoicePipeline
+	panicListener input.PanicListener
+	hud           ui.HUD
+	ackCache      *audio.AckCache
+	player        audio.Player
+	llmClient     llm.Client
+	closers       []io.Closer
+
+	mu        sync.Mutex
+	muted     bool
+	closed    bool
+	cancelRun context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+// NewRunner wires all subsystems, acquires the single-instance lock, and returns a ready Runner.
+func NewRunner(deps Dependencies) (*Runner, error) {
+	lock, err := acquireRunnerLock(deps.LockPath)
+	if err != nil {
+		return nil, err
+	}
+
+	var closers []io.Closer
+	cleanupOnErr := func() {
+		closeAll(closers)
+		_ = lock.Release()
+	}
+
+	llmClient, err := resolveLLMClient(deps)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+
+	shellExec := resolveShellExecutor(deps)
+	browserDriver := resolveBrowserDriver(deps)
+	if c, ok := browserDriver.(io.Closer); ok {
+		closers = append(closers, c)
+	}
+
+	ackCache, err := resolveAckCache(deps.AckCacheDir)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+
+	r := &Runner{
+		cfg:       deps.Config,
+		lock:      lock,
+		ackCache:  ackCache,
+		llmClient: llmClient,
+	}
+
+	platform, err := resolvePlatform(deps, r.ToggleMute, r.requestShutdown)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	closers = append(closers, platform.Closers...)
+	r.closers = closers
+	r.panicListener = platform.PanicListener
+	r.hud = platform.HUD
+	r.player = platform.Player
+
+	verifier := deps.Verifier
+	if verifier == nil {
+		verifier = audio.NewNoopSpeakerVerifier()
+	}
+
+	pipeline, err := audio.NewVoicePipeline(audio.VoicePipelineConfig{
+		Audio:         deps.Config.Audio,
+		Recorder:      platform.Recorder,
+		Player:        platform.Player,
+		VAD:           platform.VAD,
+		Verifier:      verifier,
+		Transcriber:   llmClient,
+		OnCommand:     r.dispatchCommand,
+		OnInterrupt:   r.handleInterrupt,
+		OnStateChange: r.onPipelineStateChange,
+	})
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	r.pipeline = pipeline
+
+	r.orch = agent.NewOrchestrator(agent.Deps{
+		Config:        deps.Config,
+		LLM:           llmClient,
+		Player:        platform.Player,
+		Screen:        platform.Screen,
+		Accessibility: platform.Accessibility,
+		Input:         platform.Input,
+		Browser:       browserDriver,
+		Shell:         shellExec,
+		HUD:           &hudSync{runner: r},
+		ImmediateAck:  r.playImmediateAck,
+		OnSpeakDone:   func() { r.pipeline.OpenFollowUpWindow() },
+	})
+
+	return r, nil
+}
+
+// Run starts the voice pipeline, global hotkey listener, and HUD until ctx is canceled or a fatal error occurs.
+func (r *Runner) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.cancelRun = cancel
+	r.mu.Unlock()
+	defer cancel()
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.prewarmAckCache(runCtx)
+	}()
+
+	errCh := make(chan error, 3)
+	r.startWorker(errCh, func() error {
+		return r.pipeline.Run(runCtx)
+	})
+	if r.panicListener != nil {
+		r.startWorker(errCh, func() error {
+			return r.runPanicListener(runCtx)
+		})
+	}
+	if rh, ok := r.hud.(RunnableHUD); ok {
+		r.startWorker(errCh, func() error {
+			return rh.Run(runCtx)
+		})
+	}
+
+	var runErr error
+	select {
+	case <-runCtx.Done():
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			runErr = err
+		}
+		cancel()
+	}
+
+	r.wg.Wait()
+	closeErr := r.Close()
+	if runErr != nil {
+		return runErr
+	}
+	return closeErr
+}
+
+// ToggleMute flips microphone mute state across the voice pipeline and HUD.
+func (r *Runner) ToggleMute() {
+	r.mu.Lock()
+	r.muted = !r.muted
+	muted := r.muted
+	r.mu.Unlock()
+
+	if r.pipeline != nil {
+		r.pipeline.SetMuted(muted)
+	}
+	if ms, ok := r.hud.(ui.MutedSetter); ok {
+		ms.SetMuted(muted)
+	}
+}
+
+// IsMuted reports whether microphone capture is currently muted.
+func (r *Runner) IsMuted() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.muted
+}
+
+// Close releases all platform resources and the single-instance lockfile.
+func (r *Runner) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	closers := r.closers
+	lock := r.lock
+	r.mu.Unlock()
+
+	errs := closeAll(closers)
+	if lock != nil {
+		if err := lock.Release(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) startWorker(errCh chan<- error, fn func() error) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		err := fn()
+		select {
+		case errCh <- err:
+		default:
+		}
+	}()
+}
+
+func (r *Runner) runPanicListener(ctx context.Context) error {
+	if ml, ok := r.panicListener.(MuteAwarePanicListener); ok {
+		return ml.ListenWithMute(ctx, r.handleInterrupt, r.ToggleMute)
+	}
+	return r.panicListener.Listen(ctx, r.handleInterrupt)
+}
+
+func (r *Runner) requestShutdown() {
+	r.mu.Lock()
+	cancel := r.cancelRun
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *Runner) dispatchCommand(ctx context.Context, command string) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		_ = r.orch.ExecuteInstruction(ctx, command)
+	}()
+}
+
+func (r *Runner) handleInterrupt() {
+	if r.orch != nil {
+		r.orch.Interrupt()
+	}
+}
+
+func (r *Runner) onPipelineStateChange(state constants.AgentState) {
+	if r.hud == nil {
+		return
+	}
+	msg := ""
+	if state == constants.StateListening {
+		msg = constants.HUDStatusListening
+	}
+	r.hud.SetState(state, msg)
+}
+
+func (r *Runner) prewarmAckCache(ctx context.Context) {
+	if r.ackCache == nil || r.llmClient == nil {
+		return
+	}
+	for _, phrase := range r.cfg.Audio.AckPhrases {
+		if ctx.Err() != nil {
+			return
+		}
+		if phrase == "" {
+			continue
+		}
+		_, found, err := r.ackCache.Get(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase)
+		if err == nil && found {
+			continue
+		}
+
+		warmCtx, cancel := context.WithTimeout(ctx, ackPrewarmTimeout)
+		audioBytes, speakErr := r.llmClient.Speak(warmCtx, phrase, r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice)
+		cancel()
+		if speakErr != nil || len(audioBytes) == 0 {
+			continue
+		}
+		_ = r.ackCache.Put(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase, audioBytes)
+	}
+}
+
+func (r *Runner) playImmediateAck(ctx context.Context) {
+	if r.player == nil || ctx.Err() != nil {
+		return
+	}
+	if r.ackCache != nil {
+		for _, phrase := range r.cfg.Audio.AckPhrases {
+			if phrase == "" {
+				continue
+			}
+			data, found, err := r.ackCache.Get(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase)
+			if err == nil && found && len(data) > 0 {
+				_ = r.player.Play(ctx, data)
+				return
+			}
+		}
+	}
+
+	chime, err := audio.SynthesizeChimeWAV(constants.EarconAck)
+	if err != nil {
+		return
+	}
+	_ = r.player.Play(ctx, chime)
+}
+
+type hudSync struct {
+	runner *Runner
+}
+
+func (h *hudSync) SetState(state constants.AgentState, message string) {
+	if h.runner.pipeline != nil {
+		h.runner.pipeline.SetState(state)
+	}
+	if h.runner.hud != nil {
+		h.runner.hud.SetState(state, message)
+	}
+}
+
+func acquireRunnerLock(path string) (*lockfile.Lock, error) {
+	if path == "" {
+		resolved, err := lockfile.DefaultPath()
+		if err != nil {
+			return nil, fmt.Errorf("resolve lockfile path: %w", err)
+		}
+		path = resolved
+	}
+	return lockfile.Acquire(path)
+}
+
+func resolveLLMClient(deps Dependencies) (llm.Client, error) {
+	if deps.LLM != nil {
+		return deps.LLM, nil
+	}
+	return llm.NewOpenAIClientFromConfig(deps.Config.LLM)
+}
+
+func resolveShellExecutor(deps Dependencies) shell.Executor {
+	if deps.Shell != nil {
+		return deps.Shell
+	}
+	timeout := time.Duration(deps.Config.Agent.ShellTimeoutSeconds) * time.Second
+	return shell.NewLocalExecutor(deps.Config.Agent.DefaultWorkdir, timeout)
+}
+
+func resolveBrowserDriver(deps Dependencies) browser.Driver {
+	if deps.Browser != nil {
+		return deps.Browser
+	}
+	return browser.NewCDPDriver(deps.Config.Browser)
+}
+
+func resolveAckCache(dir string) (*audio.AckCache, error) {
+	if dir == "" {
+		resolved, err := audio.DefaultAckCacheDir()
+		if err != nil {
+			return nil, fmt.Errorf("resolve ack cache dir: %w", err)
+		}
+		dir = resolved
+	}
+	return audio.NewAckCache(dir), nil
+}
+
+func resolvePlatform(deps Dependencies, onToggleMute, onQuit func()) (*PlatformIO, error) {
+	if deps.Platform != nil {
+		return deps.Platform, nil
+	}
+	return newPlatformIO(deps.Config, onToggleMute, onQuit)
+}
+
+func closeAll(closers []io.Closer) []error {
+	var errs []error
+	for i := len(closers) - 1; i >= 0; i-- {
+		if closers[i] == nil {
+			continue
+		}
+		if err := closers[i].Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}

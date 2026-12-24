@@ -2,9 +2,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
+	"github.com/IlucielI/computer-voice-agent/internal/app"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 )
@@ -27,5 +31,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("%s initialized (model=%s, panic_hotkey=%s)\n", constants.AppName, cfg.LLM.Model, cfg.Audio.PanicHotkey)
+	runner, err := app.NewRunner(app.Dependencies{Config: cfg})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "startup error: %v\n", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := runner.Run(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "runtime error: %v\n", err)
+		os.Exit(1)
+	}
 }
