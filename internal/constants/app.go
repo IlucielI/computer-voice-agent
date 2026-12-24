@@ -4,6 +4,48 @@ package constants
 const (
 	AppName           = "computer-voice-agent"
 	DefaultConfigFile = "config.yaml"
+	DefaultEnvFile    = ".env"
+)
+
+// Centralized configuration defaults.
+const (
+	DefaultLLMBaseURL          = "http://localhost:20128/v1"
+	DefaultLLMModel            = "gpt-4o-mini"
+	DefaultVisionModel         = "gpt-4o"
+	DefaultLLMTimeoutSeconds   = 60
+	DefaultWakeWord            = "hey agent"
+	DefaultPanicHotkey         = "Escape"
+	DefaultMuteHotkey          = "Ctrl+Shift+M"
+	DefaultSTTModel            = "whisper-1"
+	DefaultTTSModel            = "gpt-4o-mini-tts"
+	DefaultTTSVoice            = "alloy"
+	DefaultTTSFormat           = "wav"
+	DefaultFollowUpSeconds     = 8
+	DefaultMaxSteps            = 15
+	DefaultWorkdir             = "~"
+	DefaultShellTimeoutSeconds = 30
+	DefaultMemoryWindow        = 12
+	DefaultCDPPort             = 9222
+	DefaultEmbeddingModel      = "cf/@cf/baai/bge-m3"
+	DefaultEmbeddingDimension  = 1024
+	DefaultMaxEmbeddingWorkers = 4
+)
+
+// BargeInMode defines how voice interruption during TTS playback is triggered.
+type BargeInMode string
+
+const (
+	BargeInSTTKeyword   BargeInMode = "stt_keyword"
+	BargeInVADImmediate BargeInMode = "vad_immediate"
+	BargeInHotkeyOnly   BargeInMode = "hotkey_only"
+)
+
+// SafetyMode defines how high-risk actions are gated before execution.
+type SafetyMode string
+
+const (
+	SafetyModeFull          SafetyMode = "full"
+	SafetyModeTieredConfirm SafetyMode = "tiered_confirm"
 )
 
 // AgentState represents the current lifecycle state shown on the floating HUD.
@@ -21,14 +63,16 @@ const (
 type ActionType string
 
 const (
-	ActionClick        ActionType = "click"
-	ActionTypeText     ActionType = "type"
-	ActionHotkey       ActionType = "hotkey"
-	ActionScroll       ActionType = "scroll"
-	ActionShell        ActionType = "shell"
-	ActionBrowserOpen  ActionType = "browser_open"
-	ActionBrowserClick ActionType = "browser_click"
-	ActionBrowserType  ActionType = "browser_type"
-	ActionWait         ActionType = "wait"
-	ActionRespond      ActionType = "respond"
+	ActionClick         ActionType = "click"
+	ActionTypeText      ActionType = "type"
+	ActionHotkey        ActionType = "hotkey"
+	ActionScroll        ActionType = "scroll"
+	ActionShell         ActionType = "shell"
+	ActionBrowserOpen   ActionType = "browser_open"
+	ActionBrowserClick  ActionType = "browser_click"
+	ActionBrowserType   ActionType = "browser_type"
+	ActionObserveScreen ActionType = "observe_screen"
+	ActionWait          ActionType = "wait"
+	ActionRespond       ActionType = "respond"
+	ActionDone          ActionType = "done"
 )
