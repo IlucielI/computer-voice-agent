@@ -160,6 +160,8 @@ const (
 	DefaultVADMode           = 3
 	DefaultVADHangoverFrames = 15
 	DefaultMaxSpeechBytes    = 256000 // 8s @ 16kHz mono S16LE
+	DefaultMinSpeechRMS      = 1600.0
+	DefaultEchoGuardMs       = 450
 	DefaultTTSCacheDir       = "tts"
 	DefaultSpeakerThreshold  = 0.60
 	DefaultVoiceprintsFile   = "voiceprints.json"

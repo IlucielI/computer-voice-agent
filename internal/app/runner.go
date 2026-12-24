@@ -160,6 +160,14 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		logger:    logger,
 	}
 
+	if deps.Platform == nil {
+		if aecActive, aecErr := audio.EnsurePulseAEC(context.Background()); aecErr != nil {
+			r.logWarn("pulse aec unavailable", "err", aecErr)
+		} else if aecActive {
+			r.logInfo("pulse aec enabled", "method", "webrtc")
+		}
+	}
+
 	sched, err := resolveScheduler(deps, func(triggerCtx context.Context, job scheduler.Job) error {
 		r.dispatchCommand(triggerCtx, job.Instruction)
 		return nil
