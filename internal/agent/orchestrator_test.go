@@ -14,8 +14,11 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
+	"github.com/IlucielI/computer-voice-agent/internal/observability"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
+	"github.com/IlucielI/computer-voice-agent/internal/skills"
+	"github.com/IlucielI/computer-voice-agent/internal/templates"
 )
 
 type planCall struct {
@@ -521,5 +524,80 @@ func TestOrchestrator_ExternalMCPToolInvocation(t *testing.T) {
 	}
 	if !strings.Contains(llmClient.calls[1].sysPrompt, "issue #42: add mcp support") {
 		t.Errorf("expected MCP tool observation in step 2 prompt, got:\n%s", llmClient.calls[1].sysPrompt)
+	}
+}
+
+type stubSkillDistiller struct {
+	calledCh    chan []templates.HistoryStep
+	instruction string
+	mu          sync.Mutex
+}
+
+func (s *stubSkillDistiller) AutoDistill(_ context.Context, instruction string, history []templates.HistoryStep) (skills.Skill, bool, error) {
+	s.mu.Lock()
+	s.instruction = instruction
+	s.mu.Unlock()
+	copied := append([]templates.HistoryStep(nil), history...)
+	select {
+	case s.calledCh <- copied:
+	default:
+	}
+	return skills.Skill{Slug: "test-skill", Path: "/tmp/test-skill/SKILL.md"}, true, nil
+}
+
+func TestOrchestrator_AutoDistillAsyncAndTelemetry(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			`{"thought":"step 1","status":"Step 1","action":"shell","command":"echo 1"}`,
+			`{"thought":"step 2","status":"Step 2","action":"shell","command":"echo 2"}`,
+			`{"thought":"step 3","status":"Step 3","action":"shell","command":"echo 3"}`,
+			`{"thought":"step 4","status":"Step 4","action":"shell","command":"echo 4"}`,
+			`{"thought":"done","status":"Done","action":"respond","text":"All 4 steps finished."}`,
+		},
+	}
+
+	logDir := t.TempDir()
+	logger, err := observability.NewLogger(config.ObservabilityConfig{
+		LogLevel: "info",
+		LogDir:   logDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	distiller := &stubSkillDistiller{
+		calledCh: make(chan []templates.HistoryStep, 1),
+	}
+
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config:         config.Default(),
+		LLM:            llmClient,
+		Player:         &blockingPlayer{},
+		Shell:          shell.NewLocalExecutor(t.TempDir(), 5*time.Second),
+		SkillDistiller: distiller,
+		Logger:         logger,
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "run four-step workflow"); err != nil {
+		t.Fatalf("ExecuteInstruction: %v", err)
+	}
+
+	select {
+	case hist := <-distiller.calledCh:
+		if len(hist) != 4 {
+			t.Fatalf("expected 4 history steps passed to AutoDistill, got %d", len(hist))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async AutoDistill")
+	}
+
+	orch.Wait()
+
+	distiller.mu.Lock()
+	gotInstruction := distiller.instruction
+	distiller.mu.Unlock()
+	if gotInstruction != "run four-step workflow" {
+		t.Fatalf("unexpected distilled instruction %q", gotInstruction)
 	}
 }

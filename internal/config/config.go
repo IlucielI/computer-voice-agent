@@ -80,6 +80,7 @@ type AgentConfig struct {
 	DefaultWorkdir      string               `yaml:"default_workdir"`
 	ShellTimeoutSeconds int                  `yaml:"shell_timeout_seconds"`
 	MemoryWindow        int                  `yaml:"memory_window"`
+	Persona             string               `yaml:"persona"`
 }
 
 // BrowserConfig holds Chrome DevTools Protocol driver settings.
@@ -102,6 +103,12 @@ type MemoryConfig struct {
 	MaxDistance float64 `yaml:"max_distance"`
 }
 
+// SchedulerConfig holds proactive timer and cron job scheduler settings.
+type SchedulerConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	DBPath  string `yaml:"db_path"`
+}
+
 // MCPServerConfig configures an external MCP server connection.
 type MCPServerConfig struct {
 	Name    string            `yaml:"name"`
@@ -120,6 +127,7 @@ type Config struct {
 	Browser       BrowserConfig       `yaml:"browser"`
 	Observability ObservabilityConfig `yaml:"observability"`
 	Memory        MemoryConfig        `yaml:"memory"`
+	Scheduler     SchedulerConfig     `yaml:"scheduler"`
 	MCPServers    []MCPServerConfig   `yaml:"mcp_servers"`
 }
 
@@ -157,6 +165,7 @@ func Default() Config {
 			DefaultWorkdir:      constants.DefaultWorkdir,
 			ShellTimeoutSeconds: constants.DefaultShellTimeoutSeconds,
 			MemoryWindow:        constants.DefaultMemoryWindow,
+			Persona:             constants.DefaultPersona,
 		},
 		Browser: BrowserConfig{
 			CDPPort:  constants.DefaultCDPPort,
@@ -171,6 +180,10 @@ func Default() Config {
 			DBPath:      constants.DefaultMemoryDBPath,
 			TopK:        constants.DefaultMemoryTopK,
 			MaxDistance: constants.DefaultMemoryMaxDistance,
+		},
+		Scheduler: SchedulerConfig{
+			Enabled: false,
+			DBPath:  constants.DefaultSchedulerDBPath,
 		},
 	}
 }
@@ -351,6 +364,7 @@ func applyDefaults(cfg *Config) {
 	applyAudioDefaults(&cfg.Audio, def.Audio)
 	applyAgentDefaults(&cfg.Agent, def.Agent)
 	applyMemoryDefaults(&cfg.Memory, def.Memory)
+	applySchedulerDefaults(&cfg.Scheduler, def.Scheduler)
 	if cfg.Browser.CDPPort <= 0 {
 		cfg.Browser.CDPPort = def.Browser.CDPPort
 	}
@@ -444,6 +458,15 @@ func applyAgentDefaults(agent *AgentConfig, def AgentConfig) {
 	}
 	if agent.MemoryWindow <= 0 {
 		agent.MemoryWindow = def.MemoryWindow
+	}
+	if agent.Persona == "" {
+		agent.Persona = def.Persona
+	}
+}
+
+func applySchedulerDefaults(sched *SchedulerConfig, def SchedulerConfig) {
+	if sched.DBPath == "" {
+		sched.DBPath = def.DBPath
 	}
 }
 

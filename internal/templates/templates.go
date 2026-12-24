@@ -34,6 +34,7 @@ type AgentSystemData struct {
 	Workdir      string
 	ActiveWindow string
 	Clipboard    string
+	Persona      string
 	StepNumber   int
 	MaxSteps     int
 	Memories     []string
