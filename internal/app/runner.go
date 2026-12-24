@@ -16,6 +16,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/pkg/lockfile"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
@@ -57,6 +58,7 @@ type Dependencies struct {
 	LLM         llm.Client
 	Shell       shell.Executor
 	Browser     browser.Driver
+	Memory      memory.Store
 	Verifier    audio.SpeakerVerifier
 	Platform    *PlatformIO
 }
@@ -104,6 +106,15 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	browserDriver := resolveBrowserDriver(deps)
 	if c, ok := browserDriver.(io.Closer); ok {
 		closers = append(closers, c)
+	}
+
+	memStore, err := resolveMemoryStore(deps, llmClient)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	if memStore != nil && deps.Memory == nil {
+		closers = append(closers, memStore)
 	}
 
 	ackCache, err := resolveAckCache(deps.AckCacheDir)
@@ -161,6 +172,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		Input:         platform.Input,
 		Browser:       browserDriver,
 		Shell:         shellExec,
+		Memory:        memStore,
 		HUD:           &hudSync{runner: r},
 		SafetyPolicy:  safety.NewPolicy(deps.Config.Agent.SafetyMode),
 		ImmediateAck:  r.playImmediateAck,
@@ -168,6 +180,20 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	})
 
 	return r, nil
+}
+
+func resolveMemoryStore(deps Dependencies, llmClient llm.Client) (memory.Store, error) {
+	if deps.Memory != nil {
+		return deps.Memory, nil
+	}
+	if !deps.Config.Memory.Enabled {
+		return nil, nil
+	}
+	embedder, ok := llmClient.(llm.Embedder)
+	if !ok || embedder == nil {
+		return nil, fmt.Errorf("memory enabled but llm client does not implement Embedder")
+	}
+	return memory.NewSQLiteStore(deps.Config.Memory.DBPath, embedder)
 }
 
 // Run starts the voice pipeline, global hotkey listener, and HUD until ctx is canceled or a fatal error occurs.
@@ -210,6 +236,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	r.wg.Wait()
+	if r.orch != nil {
+		r.orch.Wait()
+	}
 	closeErr := r.Close()
 	if runErr != nil {
 		return runErr

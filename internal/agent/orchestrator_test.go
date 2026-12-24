@@ -12,6 +12,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/agent"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
 )
@@ -397,4 +398,68 @@ func TestOrchestrator_SafetyPolicyConfirmApprovedExecutes(t *testing.T) {
 	if len(sh.commands) != 1 || sh.commands[0] != "rm -rf /tmp/demo" {
 		t.Fatalf("expected shell command to execute after approval, got %v", sh.commands)
 	}
+}
+
+type stubMemoryStore struct {
+	recalled []memory.EpisodicMemory
+	savedCh  chan string
+}
+
+func (s *stubMemoryStore) SaveEpisodic(_ context.Context, summary string, _ []string) error {
+	if s.savedCh != nil {
+		select {
+		case s.savedCh <- summary:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s *stubMemoryStore) Search(_ context.Context, _ string, _ int, _ float64) ([]memory.EpisodicMemory, error) {
+	return s.recalled, nil
+}
+
+func (s *stubMemoryStore) Clear(_ context.Context) error { return nil }
+func (s *stubMemoryStore) Close() error                  { return nil }
+
+func TestOrchestrator_VectorMemoryRecallAndAsyncSave(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			`{"thought":"answer using memory","status":"Done","action":"respond","text":"Opened your dark theme project."}`,
+		},
+	}
+	memStore := &stubMemoryStore{
+		recalled: []memory.EpisodicMemory{
+			{Summary: "User prefers dark theme in VSCode", Distance: 0.12},
+		},
+		savedCh: make(chan string, 1),
+	}
+
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config: config.Default(),
+		LLM:    llmClient,
+		Player: &blockingPlayer{},
+		Memory: memStore,
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "open my editor"); err != nil {
+		t.Fatalf("ExecuteInstruction: %v", err)
+	}
+
+	if len(llmClient.calls) != 1 {
+		t.Fatalf("expected 1 Plan call, got %d", len(llmClient.calls))
+	}
+	if !strings.Contains(llmClient.calls[0].sysPrompt, "User prefers dark theme in VSCode") {
+		t.Errorf("expected recalled memory in system prompt, got:\n%s", llmClient.calls[0].sysPrompt)
+	}
+
+	select {
+	case saved := <-memStore.savedCh:
+		if !strings.Contains(saved, "open my editor") || !strings.Contains(saved, "Opened your dark theme project.") {
+			t.Errorf("unexpected async saved episodic summary: %q", saved)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async SaveEpisodic")
+	}
+	orch.Wait()
 }

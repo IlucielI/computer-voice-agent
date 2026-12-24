@@ -29,6 +29,10 @@ const (
 	envAudioTTSFormat          = "AUDIO_TTS_FORMAT"
 	envObservabilityLogLevel   = "OBS_LOG_LEVEL"
 	envObservabilityLogDir     = "OBS_LOG_DIR"
+	envMemoryEnabled           = "MEMORY_ENABLED"
+	envMemoryDBPath            = "MEMORY_DB_PATH"
+	envMemoryTopK              = "MEMORY_TOP_K"
+	envMemoryMaxDistance       = "MEMORY_MAX_DISTANCE"
 )
 
 // ProviderConfig holds OpenAI-compatible endpoint settings.
@@ -82,6 +86,14 @@ type ObservabilityConfig struct {
 	LogDir   string `yaml:"log_dir"`
 }
 
+// MemoryConfig holds local SQLite vector and episodic memory settings.
+type MemoryConfig struct {
+	Enabled     bool    `yaml:"enabled"`
+	DBPath      string  `yaml:"db_path"`
+	TopK        int     `yaml:"top_k"`
+	MaxDistance float64 `yaml:"max_distance"`
+}
+
 // Config is the root local configuration loaded from ~/.config/computer-voice-agent/config.yaml.
 type Config struct {
 	LLM           ProviderConfig      `yaml:"llm"`
@@ -89,6 +101,7 @@ type Config struct {
 	Agent         AgentConfig         `yaml:"agent"`
 	Browser       BrowserConfig       `yaml:"browser"`
 	Observability ObservabilityConfig `yaml:"observability"`
+	Memory        MemoryConfig        `yaml:"memory"`
 }
 
 // Default returns sensible baseline defaults for local execution.
@@ -128,6 +141,12 @@ func Default() Config {
 		Observability: ObservabilityConfig{
 			LogLevel: constants.DefaultLogLevel,
 			LogDir:   constants.DefaultLogDir,
+		},
+		Memory: MemoryConfig{
+			Enabled:     false,
+			DBPath:      constants.DefaultMemoryDBPath,
+			TopK:        constants.DefaultMemoryTopK,
+			MaxDistance: constants.DefaultMemoryMaxDistance,
 		},
 	}
 }
@@ -259,6 +278,7 @@ func applyEnvOverrides(cfg *Config) {
 		{envAudioTTSFormat, &cfg.Audio.TTSFormat},
 		{envObservabilityLogLevel, &cfg.Observability.LogLevel},
 		{envObservabilityLogDir, &cfg.Observability.LogDir},
+		{envMemoryDBPath, &cfg.Memory.DBPath},
 	}
 	for _, item := range stringOverrides {
 		if val := strings.TrimSpace(os.Getenv(item.envKey)); val != "" {
@@ -284,6 +304,21 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.LLM.EmbeddingDimension = dim
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv(envMemoryEnabled)); raw != "" {
+		if enabled, err := strconv.ParseBool(raw); err == nil {
+			cfg.Memory.Enabled = enabled
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(envMemoryTopK)); raw != "" {
+		if topK, err := strconv.Atoi(raw); err == nil && topK > 0 {
+			cfg.Memory.TopK = topK
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(envMemoryMaxDistance)); raw != "" {
+		if dist, err := strconv.ParseFloat(raw, 64); err == nil && dist > 0 {
+			cfg.Memory.MaxDistance = dist
+		}
+	}
 }
 
 func applyDefaults(cfg *Config) {
@@ -291,10 +326,23 @@ func applyDefaults(cfg *Config) {
 	applyLLMDefaults(&cfg.LLM, def.LLM)
 	applyAudioDefaults(&cfg.Audio, def.Audio)
 	applyAgentDefaults(&cfg.Agent, def.Agent)
+	applyMemoryDefaults(&cfg.Memory, def.Memory)
 	if cfg.Browser.CDPPort <= 0 {
 		cfg.Browser.CDPPort = def.Browser.CDPPort
 	}
 	applyObservabilityDefaults(&cfg.Observability, def.Observability)
+}
+
+func applyMemoryDefaults(mem *MemoryConfig, def MemoryConfig) {
+	if mem.DBPath == "" {
+		mem.DBPath = def.DBPath
+	}
+	if mem.TopK <= 0 {
+		mem.TopK = def.TopK
+	}
+	if mem.MaxDistance <= 0 {
+		mem.MaxDistance = def.MaxDistance
+	}
 }
 
 func applyLLMDefaults(llm *ProviderConfig, def ProviderConfig) {
