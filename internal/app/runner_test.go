@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/audio"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/observability"
 	"github.com/IlucielI/computer-voice-agent/internal/scheduler"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/ui"
@@ -345,5 +348,68 @@ func TestRunner_SchedulerAndBackgroundTasksLifecycle(t *testing.T) {
 
 	if _, err := sched.ListJobs(context.Background()); err == nil {
 		t.Fatal("expected scheduler DB to be closed on Runner shutdown")
+	}
+}
+
+type doneLLM struct{}
+
+func (d *doneLLM) Plan(_ context.Context, _, _ string, _ []byte) (string, error) {
+	return `{"thought":"done","status":"Done","action":"done"}`, nil
+}
+
+func (d *doneLLM) Transcribe(_ context.Context, _ []byte, _ string) (string, error) {
+	return "", nil
+}
+
+func (d *doneLLM) Speak(_ context.Context, _, _, _ string) ([]byte, error) {
+	return audio.SynthesizeChimeWAV(constants.EarconAck)
+}
+
+func TestRunner_StructuredLifecycleLogs(t *testing.T) {
+	logDir := t.TempDir()
+	logger, err := observability.NewLogger(config.ObservabilityConfig{
+		LogLevel: "info",
+		LogDir:   logDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+
+	deps, _ := newTestRunnerDeps(t, &mockLLM{}, &mockPanicListener{}, &mockBrowser{}, &mockCloser{})
+	deps.LLM = &doneLLM{}
+	deps.Logger = logger
+
+	runner, err := NewRunner(deps)
+	if err != nil {
+		t.Fatalf("NewRunner failed: %v", err)
+	}
+
+	runner.ToggleMute()
+	runner.handleInterrupt()
+	runner.prewarmAckCache(context.Background())
+	runner.playImmediateAck(context.Background())
+	runner.dispatchCommand(context.Background(), "say hello")
+	runner.wg.Wait()
+	_ = runner.Close()
+	_ = logger.Close()
+
+	raw, err := os.ReadFile(filepath.Join(logDir, constants.DefaultLogFile))
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	logText := string(raw)
+	for _, want := range []string{
+		`"msg":"subsystems ready"`,
+		`"msg":"mute toggled"`,
+		`"msg":"panic interrupt"`,
+		`"msg":"prewarm ack cache"`,
+		`"msg":"immediate ack"`,
+		`"msg":"command dispatched"`,
+		`"msg":"command completed"`,
+		`"duration_ms":`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("expected %s in runner logs:\n%s", want, logText)
+		}
 	}
 }

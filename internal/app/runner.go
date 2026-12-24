@@ -85,6 +85,7 @@ type Runner struct {
 	ackCache      *audio.AckCache
 	player        audio.Player
 	llmClient     llm.Client
+	logger        *observability.Logger
 	closers       []io.Closer
 
 	mu        sync.Mutex
@@ -107,7 +108,15 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		_ = lock.Release()
 	}
 
-	llmClient, err := resolveLLMClient(deps)
+	logger := deps.Logger
+	if logger == nil {
+		if l, logErr := observability.NewLogger(deps.Config.Observability); logErr == nil {
+			logger = l
+			closers = append(closers, l)
+		}
+	}
+
+	llmClient, err := resolveLLMClient(deps, logger)
 	if err != nil {
 		cleanupOnErr()
 		return nil, err
@@ -143,19 +152,12 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		return nil, err
 	}
 
-	logger := deps.Logger
-	if logger == nil {
-		if l, logErr := observability.NewLogger(deps.Config.Observability); logErr == nil {
-			logger = l
-			closers = append(closers, l)
-		}
-	}
-
 	r := &Runner{
 		cfg:       deps.Config,
 		lock:      lock,
 		ackCache:  ackCache,
 		llmClient: llmClient,
+		logger:    logger,
 	}
 
 	sched, err := resolveScheduler(deps, func(triggerCtx context.Context, job scheduler.Job) error {
@@ -235,6 +237,23 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		ImmediateAck:   r.playImmediateAck,
 		OnSpeakDone:    func() { r.pipeline.OpenFollowUpWindow() },
 	})
+
+	enabledMCP := 0
+	for _, srv := range deps.Config.MCPServers {
+		if srv.Enabled {
+			enabledMCP++
+		}
+	}
+	r.logInfo("subsystems ready",
+		"model", deps.Config.LLM.Model,
+		"vision_model", deps.Config.LLM.VisionModel,
+		"stt_model", deps.Config.Audio.STTModel,
+		"tts_model", deps.Config.Audio.TTSModel,
+		"memory_enabled", memStore != nil,
+		"scheduler_enabled", sched != nil,
+		"speaker_verification", deps.Config.Audio.SpeakerVerification.Enabled,
+		"mcp_servers", enabledMCP,
+	)
 
 	return r, nil
 }
@@ -366,6 +385,7 @@ func (r *Runner) ToggleMute() {
 	muted := r.muted
 	r.mu.Unlock()
 
+	r.logInfo("mute toggled", "muted", muted)
 	if r.pipeline != nil {
 		r.pipeline.SetMuted(muted)
 	}
@@ -437,14 +457,23 @@ func (r *Runner) requestShutdown() {
 }
 
 func (r *Runner) dispatchCommand(ctx context.Context, command string) {
+	r.logInfo("command dispatched", "command_len", len(command))
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		_ = r.orch.ExecuteInstruction(ctx, command)
+		start := time.Now()
+		err := r.orch.ExecuteInstruction(ctx, command)
+		durationMs := time.Since(start).Milliseconds()
+		if err != nil {
+			r.logError("command failed", "duration_ms", durationMs, "err", err)
+			return
+		}
+		r.logInfo("command completed", "duration_ms", durationMs)
 	}()
 }
 
 func (r *Runner) handleInterrupt() {
+	r.logWarn("panic interrupt")
 	if r.orch != nil {
 		r.orch.Interrupt()
 	}
@@ -479,6 +508,9 @@ func (r *Runner) prewarmAckCache(ctx context.Context) {
 	if r.ackCache == nil || r.llmClient == nil {
 		return
 	}
+	warmed := 0
+	cached := 0
+	failed := 0
 	for _, phrase := range r.cfg.Audio.AckPhrases {
 		if ctx.Err() != nil {
 			return
@@ -488,6 +520,7 @@ func (r *Runner) prewarmAckCache(ctx context.Context) {
 		}
 		_, found, err := r.ackCache.Get(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase)
 		if err == nil && found {
+			cached++
 			continue
 		}
 
@@ -495,10 +528,14 @@ func (r *Runner) prewarmAckCache(ctx context.Context) {
 		audioBytes, speakErr := r.llmClient.Speak(warmCtx, phrase, r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice)
 		cancel()
 		if speakErr != nil || len(audioBytes) == 0 {
+			failed++
 			continue
 		}
-		_ = r.ackCache.Put(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase, audioBytes)
+		if putErr := r.ackCache.Put(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase, audioBytes); putErr == nil {
+			warmed++
+		}
 	}
+	r.logInfo("prewarm ack cache", "warmed", warmed, "cached", cached, "failed", failed)
 }
 
 func (r *Runner) playImmediateAck(ctx context.Context) {
@@ -512,6 +549,7 @@ func (r *Runner) playImmediateAck(ctx context.Context) {
 			}
 			data, found, err := r.ackCache.Get(r.cfg.Audio.TTSModel, r.cfg.Audio.TTSVoice, r.cfg.Audio.TTSFormat, phrase)
 			if err == nil && found && len(data) > 0 {
+				r.logInfo("immediate ack", "source", "cache")
 				_ = r.player.Play(ctx, data)
 				return
 			}
@@ -522,7 +560,26 @@ func (r *Runner) playImmediateAck(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	r.logInfo("immediate ack", "source", "earcon")
 	_ = r.player.Play(ctx, chime)
+}
+
+func (r *Runner) logInfo(msg string, args ...any) {
+	if r.logger != nil {
+		r.logger.Info(msg, args...)
+	}
+}
+
+func (r *Runner) logWarn(msg string, args ...any) {
+	if r.logger != nil {
+		r.logger.Warn(msg, args...)
+	}
+}
+
+func (r *Runner) logError(msg string, args ...any) {
+	if r.logger != nil {
+		r.logger.Error(msg, args...)
+	}
 }
 
 type hudSync struct {
@@ -549,11 +606,26 @@ func acquireRunnerLock(path string) (*lockfile.Lock, error) {
 	return lockfile.Acquire(path)
 }
 
-func resolveLLMClient(deps Dependencies) (llm.Client, error) {
+func resolveLLMClient(deps Dependencies, logger *observability.Logger) (llm.Client, error) {
 	if deps.LLM != nil {
 		return deps.LLM, nil
 	}
-	return llm.NewOpenAIClientFromConfig(deps.Config.LLM)
+	var opts []llm.ClientOption
+	if logger != nil {
+		opts = append(opts, llm.WithLogger(func(level, msg string, args ...any) {
+			switch level {
+			case constants.LogLevelDebug:
+				logger.Debug(msg, args...)
+			case constants.LogLevelWarn:
+				logger.Warn(msg, args...)
+			case constants.LogLevelError:
+				logger.Error(msg, args...)
+			default:
+				logger.Info(msg, args...)
+			}
+		}))
+	}
+	return llm.NewOpenAIClientFromConfig(deps.Config.LLM, opts...)
 }
 
 func resolveShellExecutor(deps Dependencies) shell.Executor {

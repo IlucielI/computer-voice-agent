@@ -76,6 +76,8 @@ func runSubcommand(cmd string, args []string) int {
 		return runInit(args)
 	case "doctor":
 		return runDoctor(args)
+	case "logs":
+		return runLogs(args)
 	case "memory":
 		return runMemory(args)
 	case "skill":
@@ -85,9 +87,28 @@ func runSubcommand(cmd string, args []string) int {
 	case "voice":
 		return runVoice(args)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, skill, mcp, voice)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, logs, memory, skill, mcp, voice)\n", cmd)
 		return 1
 	}
+}
+
+func runLogs(args []string) int {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	tailLines := fs.Int("tail", constants.DefaultLogTailLines, "number of trailing lines to show (0 for all)")
+	follow := fs.Bool("follow", false, "stream new log lines as they are written")
+	logPath := fs.String("file", "", "path to log file (defaults to agent.log)")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := cli.TailLogs(ctx, *logPath, *tailLines, *follow, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "logs error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runInit(args []string) int {

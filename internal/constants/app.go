@@ -60,6 +60,12 @@ const (
 	DefaultLogFile       = "agent.log"
 	DefaultLogMaxBytes   = 10 * 1024 * 1024
 	DefaultLogMaxBackups = 3
+	DefaultLogTailLines  = 50
+
+	LogLevelDebug = "debug"
+	LogLevelInfo  = "info"
+	LogLevelWarn  = "warn"
+	LogLevelError = "error"
 )
 
 // RiskLevel classifies the safety risk of a planned agent action.

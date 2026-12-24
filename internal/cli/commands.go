@@ -2,9 +2,11 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -296,4 +298,134 @@ func checkChromeCDP(ctx context.Context, client *http.Client, port int) CheckRes
 		Status:  constants.CheckStatusPass,
 		Message: fmt.Sprintf("listening on port %d", port),
 	}
+}
+
+// TailLogs prints the trailing lines of the agent log file and optionally streams new entries until ctx is canceled.
+func TailLogs(ctx context.Context, logPath string, tailLines int, follow bool, w io.Writer) error {
+	if w == nil {
+		return fmt.Errorf("output writer is required")
+	}
+
+	resolved, err := resolveLogPath(logPath)
+	if err != nil {
+		return err
+	}
+
+	lines, offset, err := readTailLines(resolved, tailLines)
+	if err != nil {
+		return err
+	}
+	for _, line := range lines {
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return fmt.Errorf("write log output: %w", err)
+		}
+	}
+
+	if !follow {
+		return nil
+	}
+	return followLogFile(ctx, resolved, offset, w)
+}
+
+func resolveLogPath(logPath string) (string, error) {
+	trimmed := strings.TrimSpace(logPath)
+	if trimmed == "" {
+		trimmed = filepath.Join(constants.DefaultLogDir, constants.DefaultLogFile)
+	}
+	return expandLogHome(trimmed)
+}
+
+func expandLogHome(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+}
+
+func readTailLines(path string, tailLines int) ([]string, int64, error) {
+	f, err := os.Open(path) // #nosec G304 -- explicit log file path
+	if err != nil {
+		return nil, 0, fmt.Errorf("open log file %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	reader := bufio.NewReader(f)
+	var lines []string
+	for {
+		line, readErr := reader.ReadString('\n')
+		if line != "" {
+			lines = append(lines, strings.TrimRight(line, "\r\n"))
+			if tailLines > 0 && len(lines) > tailLines {
+				lines = lines[len(lines)-tailLines:]
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, 0, fmt.Errorf("read log file %s: %w", path, readErr)
+		}
+	}
+
+	offset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, 0, fmt.Errorf("seek log file %s: %w", path, err)
+	}
+	return lines, offset, nil
+}
+
+func followLogFile(ctx context.Context, path string, offset int64, w io.Writer) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			nextOffset, err := drainLogUpdates(path, offset, w)
+			if err != nil {
+				return err
+			}
+			offset = nextOffset
+		}
+	}
+}
+
+func drainLogUpdates(path string, offset int64, w io.Writer) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return offset, nil
+	}
+	if info.Size() < offset {
+		offset = 0
+	}
+	if info.Size() == offset {
+		return offset, nil
+	}
+
+	f, err := os.Open(path) // #nosec G304 -- explicit log file path
+	if err != nil {
+		return offset, nil
+	}
+	defer func() { _ = f.Close() }()
+
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return offset, fmt.Errorf("seek log file %s: %w", path, err)
+	}
+	if _, err := io.Copy(w, f); err != nil {
+		return offset, fmt.Errorf("stream log file %s: %w", path, err)
+	}
+	nextOffset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return offset, fmt.Errorf("tell log file %s: %w", path, err)
+	}
+	return nextOffset, nil
 }

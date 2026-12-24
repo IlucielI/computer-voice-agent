@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -599,5 +601,61 @@ func TestOrchestrator_AutoDistillAsyncAndTelemetry(t *testing.T) {
 	distiller.mu.Unlock()
 	if gotInstruction != "run four-step workflow" {
 		t.Fatalf("unexpected distilled instruction %q", gotInstruction)
+	}
+}
+
+func TestOrchestrator_StructuredStepLogs(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			"not-json",
+			`{"thought":"run shell","status":"Running echo","action":"shell","command":"echo hi"}`,
+			`{"thought":"done","status":"Done","action":"respond","text":"Finished."}`,
+		},
+	}
+
+	logDir := t.TempDir()
+	logger, err := observability.NewLogger(config.ObservabilityConfig{
+		LogLevel: "info",
+		LogDir:   logDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config: config.Default(),
+		LLM:    llmClient,
+		Player: &blockingPlayer{},
+		Shell:  shell.NewLocalExecutor(t.TempDir(), 5*time.Second),
+		Logger: logger,
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "say hi"); err != nil {
+		t.Fatalf("ExecuteInstruction: %v", err)
+	}
+	orch.Wait()
+	_ = logger.Close()
+
+	raw, err := os.ReadFile(filepath.Join(logDir, constants.DefaultLogFile))
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	logText := string(raw)
+	for _, want := range []string{
+		`"msg":"react decode error"`,
+		`"msg":"react step plan"`,
+		`"max_steps":`,
+		`"has_screenshot":`,
+		`"plan_ms":`,
+		`"msg":"react step act"`,
+		`"act_ms":`,
+		`"obs_len":`,
+		`"msg":"react speak"`,
+		`"text_len":`,
+		`"tts_ms":`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("expected %s in orchestrator logs:\n%s", want, logText)
+		}
 	}
 }
