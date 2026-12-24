@@ -67,10 +67,11 @@ func (m *WakeWordMatcher) Match(transcript string) (bool, string) {
 
 	tokens := tokenizeWords(transcript)
 	for _, pattern := range m.patterns {
-		if !tokensHavePrefix(tokens, pattern) {
+		endIdx := tokensFindSequence(tokens, pattern)
+		if endIdx < 0 {
 			continue
 		}
-		cutPos := tokens[len(pattern)-1].end
+		cutPos := tokens[endIdx].end
 		remainder := trimLeadingPunctAndSpace(transcript[cutPos:])
 		return true, remainder
 	}
@@ -78,10 +79,19 @@ func (m *WakeWordMatcher) Match(transcript string) (bool, string) {
 	return false, trimmed
 }
 
-func tokensHavePrefix(tokens []tokenSpan, pattern []string) bool {
-	if len(tokens) < len(pattern) {
-		return false
+func tokensFindSequence(tokens []tokenSpan, pattern []string) int {
+	if len(tokens) < len(pattern) || len(pattern) == 0 {
+		return -1
 	}
+	for start := 0; start <= len(tokens)-len(pattern); start++ {
+		if tokensMatchAt(tokens[start:], pattern) {
+			return start + len(pattern) - 1
+		}
+	}
+	return -1
+}
+
+func tokensMatchAt(tokens []tokenSpan, pattern []string) bool {
 	for i, want := range pattern {
 		if tokens[i].word != want {
 			return false
