@@ -649,11 +649,14 @@ func (o *Orchestrator) speak(ctx context.Context, text string) error {
 	if o.deps.Player == nil || o.deps.LLM == nil || text == "" {
 		return nil
 	}
-	audioBytes, err := o.deps.LLM.Speak(ctx, text, o.deps.Config.Audio.TTSModel, o.deps.Config.Audio.TTSVoice)
-	if err != nil {
-		return err
-	}
-	return o.deps.Player.Play(ctx, audioBytes)
+	return audio.SpeakStreamed(
+		ctx,
+		text,
+		func(synthCtx context.Context, sentence string) ([]byte, error) {
+			return o.deps.LLM.Speak(synthCtx, sentence, o.deps.Config.Audio.TTSModel, o.deps.Config.Audio.TTSVoice)
+		},
+		o.deps.Player.Play,
+	)
 }
 
 func (o *Orchestrator) setHUD(state constants.AgentState, msg string) {

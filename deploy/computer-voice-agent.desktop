@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Computer Voice Agent
+Comment=Voice-controlled desktop AI assistant
+Exec=computer-voice-agent
+Terminal=false
+Categories=Utility;Accessibility;
+X-GNOME-Autostart-enabled=true
+StartupNotify=false

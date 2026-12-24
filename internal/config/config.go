@@ -51,18 +51,26 @@ type ProviderConfig struct {
 
 // AudioConfig holds local VAD, STT, and TTS settings.
 type AudioConfig struct {
-	WakeWord        string                `yaml:"wake_word"`
-	WakeWordAliases []string              `yaml:"wake_word_aliases"`
-	STTLanguage     string                `yaml:"stt_language"`
-	AckPhrases      []string              `yaml:"ack_phrases"`
-	PanicHotkey     string                `yaml:"panic_hotkey"`
-	MuteHotkey      string                `yaml:"mute_hotkey"`
-	STTModel        string                `yaml:"stt_model"`
-	TTSModel        string                `yaml:"tts_model"`
-	TTSVoice        string                `yaml:"tts_voice"`
-	TTSFormat       string                `yaml:"tts_format"`
-	BargeInMode     constants.BargeInMode `yaml:"barge_in_mode"`
-	FollowUpSeconds int                   `yaml:"follow_up_seconds"`
+	WakeWord            string                    `yaml:"wake_word"`
+	WakeWordAliases     []string                  `yaml:"wake_word_aliases"`
+	STTLanguage         string                    `yaml:"stt_language"`
+	AckPhrases          []string                  `yaml:"ack_phrases"`
+	PanicHotkey         string                    `yaml:"panic_hotkey"`
+	MuteHotkey          string                    `yaml:"mute_hotkey"`
+	STTModel            string                    `yaml:"stt_model"`
+	TTSModel            string                    `yaml:"tts_model"`
+	TTSVoice            string                    `yaml:"tts_voice"`
+	TTSFormat           string                    `yaml:"tts_format"`
+	BargeInMode         constants.BargeInMode     `yaml:"barge_in_mode"`
+	FollowUpSeconds     int                       `yaml:"follow_up_seconds"`
+	SpeakerVerification SpeakerVerificationConfig `yaml:"speaker_verification"`
+}
+
+// SpeakerVerificationConfig holds local voiceprint verification settings.
+type SpeakerVerificationConfig struct {
+	Enabled         bool    `yaml:"enabled"`
+	Threshold       float64 `yaml:"threshold"`
+	VoiceprintsPath string  `yaml:"voiceprints_path"`
 }
 
 // AgentConfig holds ReAct orchestrator and shell execution settings.
@@ -137,6 +145,11 @@ func Default() Config {
 			TTSFormat:       constants.DefaultTTSFormat,
 			BargeInMode:     constants.BargeInSTTKeyword,
 			FollowUpSeconds: constants.DefaultFollowUpSeconds,
+			SpeakerVerification: SpeakerVerificationConfig{
+				Enabled:         false,
+				Threshold:       constants.DefaultSpeakerThreshold,
+				VoiceprintsPath: "~/.config/" + constants.AppName + "/" + constants.DefaultVoiceprintsFile,
+			},
 		},
 		Agent: AgentConfig{
 			MaxSteps:            constants.DefaultMaxSteps,
@@ -407,6 +420,12 @@ func applyAudioDefaults(audio *AudioConfig, def AudioConfig) {
 	}
 	if audio.FollowUpSeconds <= 0 {
 		audio.FollowUpSeconds = def.FollowUpSeconds
+	}
+	if audio.SpeakerVerification.Threshold <= 0 {
+		audio.SpeakerVerification.Threshold = def.SpeakerVerification.Threshold
+	}
+	if audio.SpeakerVerification.VoiceprintsPath == "" {
+		audio.SpeakerVerification.VoiceprintsPath = def.SpeakerVerification.VoiceprintsPath
 	}
 }
 

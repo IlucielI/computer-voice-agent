@@ -1,0 +1,14 @@
+[Unit]
+Description=Computer Voice Agent (Standalone Desktop AI Assistant)
+After=graphical-session.target sound.target pipewire-pulse.service pulseaudio.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/computer-voice-agent
+Restart=on-failure
+RestartSec=3
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=graphical-session.target
