@@ -25,6 +25,9 @@ const (
 	DefaultWorkdir             = "~"
 	DefaultShellTimeoutSeconds = 30
 	DefaultMemoryWindow        = 12
+	DefaultUISettleTimeoutMS   = 300
+	DefaultUISettlePollMS      = 50
+	DefaultWaitActionMS        = 500
 	DefaultCDPPort             = 9222
 	DefaultEmbeddingModel      = "cf/@cf/baai/bge-m3"
 	DefaultEmbeddingDimension  = 1024

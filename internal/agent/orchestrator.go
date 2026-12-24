@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/IlucielI/computer-voice-agent/internal/audio"
 	"github.com/IlucielI/computer-voice-agent/internal/browser"
@@ -23,32 +25,41 @@ import (
 // Action represents a structured decision returned by the planner LLM.
 type Action struct {
 	Thought  string               `json:"thought"`
+	Status   string               `json:"status,omitempty"`
 	Action   constants.ActionType `json:"action"`
 	X        int                  `json:"x,omitempty"`
 	Y        int                  `json:"y,omitempty"`
+	DX       int                  `json:"dx,omitempty"`
+	DY       int                  `json:"dy,omitempty"`
 	Text     string               `json:"text,omitempty"`
 	Command  string               `json:"command,omitempty"`
 	URL      string               `json:"url,omitempty"`
 	Selector string               `json:"selector,omitempty"`
+	Keys     []string             `json:"keys,omitempty"`
 }
 
 // Deps bundles the modular interfaces required by Orchestrator.
 type Deps struct {
-	Config  config.Config
-	LLM     llm.Client
-	Player  audio.Player
-	Screen  screen.Capturer
-	Input   input.Controller
-	Browser browser.Driver
-	Shell   shell.Executor
-	HUD     ui.HUD
+	Config        config.Config
+	LLM           llm.Client
+	Player        audio.Player
+	Screen        screen.Capturer
+	Accessibility screen.AccessibilityReader
+	Input         input.Controller
+	Browser       browser.Driver
+	Shell         shell.Executor
+	HUD           ui.HUD
+	ImmediateAck  func(ctx context.Context)
+	OnSpeakDone   func()
 }
 
-// Orchestrator executes user tasks and supports instant hard-interrupt cancellation.
+// Orchestrator executes multi-step ReAct tasks and supports instant hard-interrupt cancellation.
 type Orchestrator struct {
-	deps   Deps
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	deps         Deps
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	speechCancel context.CancelFunc
+	turns        []templates.HistoryStep
 }
 
 // NewOrchestrator creates an Orchestrator with the given dependencies.
@@ -56,20 +67,25 @@ func NewOrchestrator(deps Deps) *Orchestrator {
 	return &Orchestrator{deps: deps}
 }
 
-// Interrupt immediately cancels any active action execution or TTS playback.
+// Interrupt immediately cancels any active action execution and TTS playback.
 func (o *Orchestrator) Interrupt() {
 	o.mu.Lock()
 	cancel := o.cancel
 	o.cancel = nil
+	speechCancel := o.speechCancel
+	o.speechCancel = nil
 	o.mu.Unlock()
 
+	if speechCancel != nil {
+		speechCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
 	o.setHUD(constants.StateIdle, "Stopped")
 }
 
-// ExecuteInstruction runs a single instruction cycle with cancellation support.
+// ExecuteInstruction runs the multi-step Observe -> Think -> Act loop for a user instruction.
 func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction string) error {
 	o.Interrupt()
 
@@ -79,45 +95,355 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 	o.mu.Unlock()
 	defer cancel()
 
-	o.setHUD(constants.StateThinking, instruction)
-
-	sysPrompt, err := templates.RenderAgentSystemPrompt(templates.AgentSystemData{OS: runtime.GOOS})
-	if err != nil {
-		return fmt.Errorf("render system prompt: %w", err)
+	if o.deps.ImmediateAck != nil {
+		go o.deps.ImmediateAck(ctx)
 	}
 
-	raw, err := o.deps.LLM.Plan(ctx, sysPrompt, instruction, nil)
-	if err != nil {
-		return fmt.Errorf("plan action: %w", err)
+	maxSteps := o.effectiveMaxSteps()
+	var stepHistory []templates.HistoryStep
+	var pendingScreenshot []byte
+	var lastScreenshot []byte
+
+	for step := 1; step <= maxSteps; step++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		o.setHUD(constants.StateThinking, instruction)
+
+		sysPrompt, err := o.renderPrompt(ctx, step, maxSteps, stepHistory)
+		if err != nil {
+			return err
+		}
+
+		raw, err := o.deps.LLM.Plan(ctx, sysPrompt, instruction, pendingScreenshot)
+		if pendingScreenshot != nil {
+			lastScreenshot = pendingScreenshot
+			pendingScreenshot = nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			o.speakError(ctx, err)
+			return fmt.Errorf("plan action: %w", err)
+		}
+
+		var act Action
+		if err := json.Unmarshal([]byte(raw), &act); err != nil {
+			if step == maxSteps {
+				o.speakError(ctx, err)
+				return fmt.Errorf("decode action: %w", err)
+			}
+			stepHistory = append(stepHistory, templates.HistoryStep{
+				Step:   step,
+				Action: "invalid_json",
+				Error:  fmt.Sprintf("decode action: %v", err),
+			})
+			continue
+		}
+
+		statusMsg := strings.TrimSpace(act.Status)
+		if statusMsg == "" {
+			statusMsg = string(act.Action)
+		}
+		o.setHUD(constants.StateActing, statusMsg)
+
+		if act.Action == constants.ActionRespond || act.Action == constants.ActionDone {
+			return o.finishInstruction(ctx, instruction, act, statusMsg)
+		}
+
+		o.speakProgress(ctx, act.Status)
+
+		obs, nextScreenshot, err := o.dispatch(ctx, act)
+		if nextScreenshot != nil {
+			pendingScreenshot = nextScreenshot
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			stepHistory = append(stepHistory, templates.HistoryStep{
+				Step:    step,
+				Action:  string(act.Action),
+				Status:  act.Status,
+				Thought: act.Thought,
+				Error:   err.Error(),
+			})
+			continue
+		}
+
+		stepHistory = append(stepHistory, templates.HistoryStep{
+			Step:        step,
+			Action:      string(act.Action),
+			Status:      act.Status,
+			Thought:     act.Thought,
+			Observation: obs,
+		})
+
+		if needsUISettle(act.Action) {
+			o.settleUI(ctx, lastScreenshot)
+		}
 	}
 
-	var act Action
-	if err := json.Unmarshal([]byte(raw), &act); err != nil {
-		return fmt.Errorf("decode action: %w", err)
-	}
-	return o.dispatch(ctx, act)
+	err := fmt.Errorf("max steps (%d) reached without completion", maxSteps)
+	o.speakError(ctx, err)
+	return err
 }
 
-func (o *Orchestrator) dispatch(ctx context.Context, act Action) error {
-	o.setHUD(constants.StateActing, string(act.Action))
+func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string, act Action, statusMsg string) error {
+	o.cancelProgressSpeech()
+	if act.Action == constants.ActionRespond {
+		if err := o.speak(ctx, act.Text); err != nil {
+			return err
+		}
+		if o.deps.OnSpeakDone != nil {
+			o.deps.OnSpeakDone()
+		}
+		o.recordTurn(instruction, act.Text)
+		o.setHUD(constants.StateIdle, act.Text)
+		return nil
+	}
+	o.recordTurn(instruction, statusMsg)
+	o.setHUD(constants.StateIdle, statusMsg)
+	return nil
+}
 
+func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, stepHistory []templates.HistoryStep) (string, error) {
+	a11ySummary := o.observeAccessibility(ctx)
+	history := o.combinedHistory(stepHistory)
+
+	sysPrompt, err := templates.RenderAgentSystemPrompt(templates.AgentSystemData{
+		OS:           runtime.GOOS,
+		Workdir:      o.currentWorkdir(),
+		ActiveWindow: a11ySummary,
+		StepNumber:   step,
+		MaxSteps:     maxSteps,
+		History:      history,
+	})
+	if err != nil {
+		return "", fmt.Errorf("render system prompt: %w", err)
+	}
+	return sysPrompt, nil
+}
+
+func (o *Orchestrator) observeAccessibility(ctx context.Context) string {
+	if o.deps.Accessibility == nil {
+		return ""
+	}
+	elements, err := o.deps.Accessibility.FocusedElements(ctx)
+	if err != nil || len(elements) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(elements))
+	for _, el := range elements {
+		parts = append(parts, fmt.Sprintf("%s(%q@%d,%d)", el.Role, el.Name, el.X, el.Y))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (o *Orchestrator) currentWorkdir() string {
+	if wp, ok := o.deps.Shell.(shell.WorkdirProvider); ok {
+		return wp.Workdir()
+	}
+	return o.deps.Config.Agent.DefaultWorkdir
+}
+
+func (o *Orchestrator) effectiveMaxSteps() int {
+	if o.deps.Config.Agent.MaxSteps > 0 {
+		return o.deps.Config.Agent.MaxSteps
+	}
+	return constants.DefaultMaxSteps
+}
+
+func (o *Orchestrator) effectiveMemoryWindow() int {
+	if o.deps.Config.Agent.MemoryWindow > 0 {
+		return o.deps.Config.Agent.MemoryWindow
+	}
+	return constants.DefaultMemoryWindow
+}
+
+func (o *Orchestrator) combinedHistory(stepHistory []templates.HistoryStep) []templates.HistoryStep {
+	o.mu.Lock()
+	recent := append([]templates.HistoryStep(nil), o.turns...)
+	o.mu.Unlock()
+	return append(recent, stepHistory...)
+}
+
+func (o *Orchestrator) recordTurn(instruction, reply string) {
+	window := o.effectiveMemoryWindow()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.turns = append(o.turns, templates.HistoryStep{
+		Step:        0,
+		Action:      "user_turn",
+		Thought:     instruction,
+		Observation: reply,
+	})
+	if len(o.turns) > window {
+		o.turns = append([]templates.HistoryStep(nil), o.turns[len(o.turns)-window:]...)
+	}
+}
+
+func (o *Orchestrator) dispatch(ctx context.Context, act Action) (string, []byte, error) {
 	switch act.Action {
 	case constants.ActionShell:
 		if o.deps.Shell == nil {
-			return fmt.Errorf("shell executor not configured")
+			return "", nil, fmt.Errorf("shell executor not configured")
 		}
-		_, err := o.deps.Shell.Run(ctx, act.Command)
-		return err
+		out, err := o.deps.Shell.Run(ctx, act.Command)
+		return shell.MaskSecrets(strings.TrimSpace(out)), nil, err
 	case constants.ActionBrowserOpen:
 		if o.deps.Browser == nil {
-			return fmt.Errorf("browser driver not configured")
+			return "", nil, fmt.Errorf("browser driver not configured")
 		}
-		return o.deps.Browser.Open(ctx, act.URL)
-	case constants.ActionRespond:
-		return o.speak(ctx, act.Text)
+		return fmt.Sprintf("opened %s", act.URL), nil, o.deps.Browser.Open(ctx, act.URL)
+	case constants.ActionBrowserClick:
+		if o.deps.Browser == nil {
+			return "", nil, fmt.Errorf("browser driver not configured")
+		}
+		return fmt.Sprintf("clicked %s", act.Selector), nil, o.deps.Browser.Click(ctx, act.Selector)
+	case constants.ActionBrowserType:
+		if o.deps.Browser == nil {
+			return "", nil, fmt.Errorf("browser driver not configured")
+		}
+		return fmt.Sprintf("typed into %s", act.Selector), nil, o.deps.Browser.Type(ctx, act.Selector, act.Text)
+	case constants.ActionClick:
+		if o.deps.Input == nil {
+			return "", nil, fmt.Errorf("input controller not configured")
+		}
+		return fmt.Sprintf("clicked (%d,%d)", act.X, act.Y), nil, o.deps.Input.Click(ctx, act.X, act.Y)
+	case constants.ActionTypeText:
+		if o.deps.Input == nil {
+			return "", nil, fmt.Errorf("input controller not configured")
+		}
+		return "typed text", nil, o.deps.Input.TypeText(ctx, act.Text)
+	case constants.ActionHotkey:
+		if o.deps.Input == nil {
+			return "", nil, fmt.Errorf("input controller not configured")
+		}
+		return fmt.Sprintf("pressed hotkey %v", act.Keys), nil, o.deps.Input.Hotkey(ctx, act.Keys...)
+	case constants.ActionScroll:
+		if o.deps.Input == nil {
+			return "", nil, fmt.Errorf("input controller not configured")
+		}
+		return fmt.Sprintf("scrolled (%d,%d)", act.DX, act.DY), nil, o.deps.Input.Scroll(ctx, act.DX, act.DY)
+	case constants.ActionObserveScreen:
+		if o.deps.Screen == nil {
+			return "", nil, fmt.Errorf("screen capturer not configured")
+		}
+		img, err := o.deps.Screen.CapturePNG(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		return "captured screen screenshot", img, nil
+	case constants.ActionWait:
+		return o.waitStep(ctx)
 	default:
-		return fmt.Errorf("action %q handler not yet wired", act.Action)
+		return "", nil, fmt.Errorf("unsupported action %q", act.Action)
 	}
+}
+
+func (o *Orchestrator) waitStep(ctx context.Context) (string, []byte, error) {
+	timer := time.NewTimer(time.Duration(constants.DefaultWaitActionMS) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	case <-timer.C:
+		return "waited", nil, nil
+	}
+}
+
+func (o *Orchestrator) settleUI(ctx context.Context, prevFrame []byte) {
+	if o.deps.Screen == nil {
+		return
+	}
+	poll := time.Duration(constants.DefaultUISettlePollMS) * time.Millisecond
+	if prevFrame == nil {
+		timer := time.NewTimer(poll)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		return
+	}
+
+	deadline := time.Now().Add(time.Duration(constants.DefaultUISettleTimeoutMS) * time.Millisecond)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			curr, err := o.deps.Screen.CapturePNG(ctx)
+			if err == nil && o.deps.Screen.HasChanged(prevFrame, curr) {
+				return
+			}
+		}
+	}
+}
+
+func needsUISettle(action constants.ActionType) bool {
+	switch action {
+	case constants.ActionClick, constants.ActionBrowserOpen, constants.ActionBrowserClick, constants.ActionHotkey:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *Orchestrator) speakProgress(parentCtx context.Context, status string) {
+	trimmed := strings.TrimSpace(status)
+	if trimmed == "" || o.deps.Player == nil || o.deps.LLM == nil {
+		return
+	}
+
+	o.mu.Lock()
+	if o.speechCancel != nil {
+		o.speechCancel()
+	}
+	speechCtx, speechCancel := context.WithCancel(parentCtx)
+	o.speechCancel = speechCancel
+	o.mu.Unlock()
+
+	go func() {
+		defer speechCancel()
+		audioBytes, err := o.deps.LLM.Speak(speechCtx, trimmed, o.deps.Config.Audio.TTSModel, o.deps.Config.Audio.TTSVoice)
+		if err != nil || speechCtx.Err() != nil {
+			return
+		}
+		_ = o.deps.Player.Play(speechCtx, audioBytes)
+	}()
+}
+
+func (o *Orchestrator) cancelProgressSpeech() {
+	o.mu.Lock()
+	speechCancel := o.speechCancel
+	o.speechCancel = nil
+	o.mu.Unlock()
+
+	if speechCancel != nil {
+		speechCancel()
+	}
+}
+
+func (o *Orchestrator) speakError(ctx context.Context, err error) {
+	o.cancelProgressSpeech()
+	msg := fmt.Sprintf("Error: %v", err)
+	o.setHUD(constants.StateIdle, msg)
+	if o.deps.Player == nil || o.deps.LLM == nil || ctx.Err() != nil {
+		return
+	}
+	audioBytes, speakErr := o.deps.LLM.Speak(ctx, "Sorry, an error occurred while executing that request.", o.deps.Config.Audio.TTSModel, o.deps.Config.Audio.TTSVoice)
+	if speakErr != nil || ctx.Err() != nil {
+		return
+	}
+	_ = o.deps.Player.Play(ctx, audioBytes)
 }
 
 func (o *Orchestrator) speak(ctx context.Context, text string) error {
