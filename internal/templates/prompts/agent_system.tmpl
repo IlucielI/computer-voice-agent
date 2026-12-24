@@ -26,6 +26,13 @@ You are the planner for a cross-platform, lightweight voice and computer-use age
 - Step: {{ .StepNumber }}{{ if gt .MaxSteps 0 }} / {{ .MaxSteps }}{{ end }}
 {{- end }}
 {{- end }}
+{{- if .Memories }}
+
+## Recalled Memories
+{{- range .Memories }}
+- {{ . }}
+{{- end }}
+{{- end }}
 {{- if .History }}
 
 ## Recent Step History

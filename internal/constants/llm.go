@@ -6,6 +6,7 @@ const (
 	EndpointAudioTranscriptions = "/audio/transcriptions"
 	EndpointAudioSpeech         = "/audio/speech"
 	EndpointModels              = "/models"
+	EndpointEmbeddings          = "/embeddings"
 
 	DefaultLLMMaxAttempts = 3
 	DefaultLLMRetryBaseMs = 200

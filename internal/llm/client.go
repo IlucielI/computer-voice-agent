@@ -86,6 +86,24 @@ func WithTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// WithEmbeddingModel sets the model used for /embeddings requests.
+func WithEmbeddingModel(model string) ClientOption {
+	return func(c *OpenAIClient) {
+		if trimmed := strings.TrimSpace(model); trimmed != "" {
+			c.embeddingModel = trimmed
+		}
+	}
+}
+
+// WithMaxEmbeddingWorkers sets the maximum parallel worker count for batched embeddings.
+func WithMaxEmbeddingWorkers(workers int) ClientOption {
+	return func(c *OpenAIClient) {
+		if workers > 0 {
+			c.maxEmbeddingWorkers = workers
+		}
+	}
+}
+
 // WithHTTPClient replaces the underlying HTTP client.
 func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(c *OpenAIClient) {
@@ -115,6 +133,8 @@ type OpenAIClient struct {
 	fallbackModels       []string
 	visionModel          string
 	visionFallbackModels []string
+	embeddingModel       string
+	maxEmbeddingWorkers  int
 	actionSchema         json.RawMessage
 	sttLanguage          string
 	ttsFormat            string
@@ -126,12 +146,14 @@ type OpenAIClient struct {
 // NewOpenAIClient constructs an OpenAI-compatible client.
 func NewOpenAIClient(baseURL, apiKey, model string, opts ...ClientOption) *OpenAIClient {
 	c := &OpenAIClient{
-		baseURL:        strings.TrimRight(baseURL, "/"),
-		apiKey:         apiKey,
-		model:          strings.TrimSpace(model),
-		ttsFormat:      constants.DefaultTTSFormat,
-		maxAttempts:    constants.DefaultLLMMaxAttempts,
-		retryBaseDelay: time.Duration(constants.DefaultLLMRetryBaseMs) * time.Millisecond,
+		baseURL:             strings.TrimRight(baseURL, "/"),
+		apiKey:              apiKey,
+		model:               strings.TrimSpace(model),
+		embeddingModel:      constants.DefaultEmbeddingModel,
+		maxEmbeddingWorkers: constants.DefaultMaxEmbeddingWorkers,
+		ttsFormat:           constants.DefaultTTSFormat,
+		maxAttempts:         constants.DefaultLLMMaxAttempts,
+		retryBaseDelay:      time.Duration(constants.DefaultLLMRetryBaseMs) * time.Millisecond,
 		httpClient: &http.Client{
 			Timeout: constants.DefaultLLMTimeoutSeconds * time.Second,
 		},
@@ -155,6 +177,8 @@ func NewOpenAIClientFromConfig(cfg config.ProviderConfig, opts ...ClientOption) 
 		WithVisionModel(cfg.VisionModel),
 		WithFallbackModels(cfg.FallbackModels...),
 		WithVisionFallbackModels(cfg.VisionFallbackModels...),
+		WithEmbeddingModel(cfg.EmbeddingModel),
+		WithMaxEmbeddingWorkers(cfg.MaxEmbeddingWorkers),
 		WithActionSchema(schemaRaw),
 	}
 	if cfg.TimeoutSeconds > 0 {

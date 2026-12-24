@@ -85,6 +85,18 @@ func TestLoad_MissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Browser.Headless {
 		t.Errorf("expected default headless false, got true")
 	}
+	if cfg.Memory.Enabled {
+		t.Errorf("expected default memory.enabled false, got true")
+	}
+	if cfg.Memory.DBPath != constants.DefaultMemoryDBPath {
+		t.Errorf("expected default memory.db_path %q, got %q", constants.DefaultMemoryDBPath, cfg.Memory.DBPath)
+	}
+	if cfg.Memory.TopK != constants.DefaultMemoryTopK {
+		t.Errorf("expected default memory.top_k %d, got %d", constants.DefaultMemoryTopK, cfg.Memory.TopK)
+	}
+	if cfg.Memory.MaxDistance != constants.DefaultMemoryMaxDistance {
+		t.Errorf("expected default memory.max_distance %v, got %v", constants.DefaultMemoryMaxDistance, cfg.Memory.MaxDistance)
+	}
 }
 
 func TestLoad_CustomYAML(t *testing.T) {
@@ -279,5 +291,33 @@ func TestLoad_InvalidIntEnvIgnored(t *testing.T) {
 	if cfg.LLM.EmbeddingDimension != constants.DefaultEmbeddingDimension {
 		t.Errorf("expected default embedding_dimension %d when env is invalid, got %d",
 			constants.DefaultEmbeddingDimension, cfg.LLM.EmbeddingDimension)
+	}
+}
+
+func TestLoad_MemoryEnvOverrides(t *testing.T) {
+	clearTestEnv(t, "MEMORY_ENABLED", "MEMORY_DB_PATH", "MEMORY_TOP_K", "MEMORY_MAX_DISTANCE")
+	t.Setenv("MEMORY_ENABLED", "true")
+	t.Setenv("MEMORY_DB_PATH", "/tmp/custom-memory.db")
+	t.Setenv("MEMORY_TOP_K", "8")
+	t.Setenv("MEMORY_MAX_DISTANCE", "0.35")
+
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	cfg, err := config.Load(filepath.Join(dir, "nonexistent.yaml"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.Memory.Enabled {
+		t.Errorf("expected memory.enabled true, got false")
+	}
+	if cfg.Memory.DBPath != "/tmp/custom-memory.db" {
+		t.Errorf("expected memory.db_path /tmp/custom-memory.db, got %q", cfg.Memory.DBPath)
+	}
+	if cfg.Memory.TopK != 8 {
+		t.Errorf("expected memory.top_k 8, got %d", cfg.Memory.TopK)
+	}
+	if cfg.Memory.MaxDistance != 0.35 {
+		t.Errorf("expected memory.max_distance 0.35, got %v", cfg.Memory.MaxDistance)
 	}
 }

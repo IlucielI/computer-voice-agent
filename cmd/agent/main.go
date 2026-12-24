@@ -14,6 +14,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/cli"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/observability"
 )
 
@@ -67,11 +68,13 @@ func runSubcommand(cmd string, args []string) int {
 		return runInit(args)
 	case "doctor":
 		return runDoctor(args)
+	case "memory":
+		return runMemory(args)
 	case "mcp":
 		fmt.Println(constants.AppName + ": MCP server mode (roadmap)")
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, mcp)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, mcp)\n", cmd)
 		return 1
 	}
 }
@@ -113,5 +116,38 @@ func runDoctor(args []string) int {
 	if report.HasFailures() {
 		return 1
 	}
+	return 0
+}
+
+func runMemory(args []string) int {
+	if len(args) == 0 || args[0] != "clear" {
+		fmt.Fprintf(os.Stderr, "usage: %s memory clear\n", constants.AppName)
+		return 1
+	}
+
+	cfgPath, err := config.DefaultPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config path error: %v\n", err)
+		return 1
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config load error: %v\n", err)
+		return 1
+	}
+
+	store, err := memory.NewSQLiteStore(cfg.Memory.DBPath, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "memory open error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = store.Close() }()
+
+	if err := store.Clear(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "memory clear error: %v\n", err)
+		return 1
+	}
+	fmt.Println("Memory cleared.")
 	return 0
 }

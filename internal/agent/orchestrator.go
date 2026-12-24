@@ -16,6 +16,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
@@ -49,6 +50,7 @@ type Deps struct {
 	Input         input.Controller
 	Browser       browser.Driver
 	Shell         shell.Executor
+	Memory        memory.Store
 	HUD           ui.HUD
 	SafetyPolicy  safety.Evaluator
 	ConfirmFunc   func(ctx context.Context, reason string) (bool, error)
@@ -63,11 +65,17 @@ type Orchestrator struct {
 	cancel       context.CancelFunc
 	speechCancel context.CancelFunc
 	turns        []templates.HistoryStep
+	saveWG       sync.WaitGroup
 }
 
 // NewOrchestrator creates an Orchestrator with the given dependencies.
 func NewOrchestrator(deps Deps) *Orchestrator {
 	return &Orchestrator{deps: deps}
+}
+
+// Wait blocks until all in-flight asynchronous memory save operations complete.
+func (o *Orchestrator) Wait() {
+	o.saveWG.Wait()
 }
 
 // Interrupt immediately cancels any active action execution and TTS playback.
@@ -103,6 +111,7 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 	}
 
 	maxSteps := o.effectiveMaxSteps()
+	recalledMemories := o.recallMemories(ctx, instruction)
 	var stepHistory []templates.HistoryStep
 	var pendingScreenshot []byte
 	var lastScreenshot []byte
@@ -114,7 +123,7 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 
 		o.setHUD(constants.StateThinking, instruction)
 
-		sysPrompt, err := o.renderPrompt(ctx, step, maxSteps, stepHistory)
+		sysPrompt, err := o.renderPrompt(ctx, step, maxSteps, recalledMemories, stepHistory)
 		if err != nil {
 			return err
 		}
@@ -287,15 +296,17 @@ func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string
 			o.deps.OnSpeakDone()
 		}
 		o.recordTurn(instruction, act.Text)
+		o.saveEpisodicAsync(instruction, act.Text)
 		o.setHUD(constants.StateIdle, act.Text)
 		return nil
 	}
 	o.recordTurn(instruction, statusMsg)
+	o.saveEpisodicAsync(instruction, statusMsg)
 	o.setHUD(constants.StateIdle, statusMsg)
 	return nil
 }
 
-func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, stepHistory []templates.HistoryStep) (string, error) {
+func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, recalledMemories []string, stepHistory []templates.HistoryStep) (string, error) {
 	a11ySummary := o.observeAccessibility(ctx)
 	history := o.combinedHistory(stepHistory)
 
@@ -305,12 +316,72 @@ func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, ste
 		ActiveWindow: a11ySummary,
 		StepNumber:   step,
 		MaxSteps:     maxSteps,
+		Memories:     recalledMemories,
 		History:      history,
 	})
 	if err != nil {
 		return "", fmt.Errorf("render system prompt: %w", err)
 	}
 	return sysPrompt, nil
+}
+
+func (o *Orchestrator) recallMemories(ctx context.Context, instruction string) []string {
+	if o.deps.Memory == nil || strings.TrimSpace(instruction) == "" {
+		return nil
+	}
+	topK := o.deps.Config.Memory.TopK
+	if topK <= 0 {
+		topK = constants.DefaultMemoryTopK
+	}
+	maxDist := o.deps.Config.Memory.MaxDistance
+	if maxDist <= 0 {
+		maxDist = constants.DefaultMemoryMaxDistance
+	}
+	results, err := o.deps.Memory.Search(ctx, instruction, topK, maxDist)
+	if err != nil || len(results) == 0 {
+		return nil
+	}
+	summaries := make([]string, 0, len(results))
+	for _, m := range results {
+		if trimmed := strings.TrimSpace(m.Summary); trimmed != "" {
+			summaries = append(summaries, trimmed)
+		}
+	}
+	return summaries
+}
+
+func (o *Orchestrator) saveEpisodicAsync(instruction, outcome string) {
+	if o.deps.Memory == nil {
+		return
+	}
+	summary := formatEpisodicSummary(instruction, outcome)
+	if summary == "" {
+		return
+	}
+	store := o.deps.Memory
+	o.saveWG.Add(1)
+	go func() {
+		defer o.saveWG.Done()
+		timeout := time.Duration(constants.DefaultMemorySaveTimeoutSeconds) * time.Second
+		saveCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_ = store.SaveEpisodic(saveCtx, summary, nil)
+	}()
+}
+
+func formatEpisodicSummary(instruction, outcome string) string {
+	req := strings.TrimSpace(instruction)
+	res := strings.TrimSpace(outcome)
+	if req == "" && res == "" {
+		return ""
+	}
+	if res == "" {
+		return req
+	}
+	if req == "" {
+		return res
+	}
+	return fmt.Sprintf("Instruction: %s | Outcome: %s", req, res)
 }
 
 func (o *Orchestrator) observeAccessibility(ctx context.Context) string {

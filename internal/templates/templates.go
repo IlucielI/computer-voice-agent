@@ -36,6 +36,7 @@ type AgentSystemData struct {
 	Clipboard    string
 	StepNumber   int
 	MaxSteps     int
+	Memories     []string
 	History      []HistoryStep
 }
 
