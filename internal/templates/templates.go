@@ -40,11 +40,26 @@ type AgentSystemData struct {
 	History      []HistoryStep
 }
 
+// SkillDistillData holds context parameters for skill_distill.tmpl.
+type SkillDistillData struct {
+	Instruction string
+	History     []HistoryStep
+}
+
 // RenderAgentSystemPrompt renders the control-plane system prompt template.
 func RenderAgentSystemPrompt(data AgentSystemData) (string, error) {
 	var buf bytes.Buffer
 	if err := parsedPrompts.ExecuteTemplate(&buf, "agent_system.tmpl", data); err != nil {
 		return "", fmt.Errorf("execute agent_system.tmpl: %w", err)
+	}
+	return strings.TrimSpace(buf.String()), nil
+}
+
+// RenderSkillDistillPrompt renders the skill distillation prompt template.
+func RenderSkillDistillPrompt(data SkillDistillData) (string, error) {
+	var buf bytes.Buffer
+	if err := parsedPrompts.ExecuteTemplate(&buf, "skill_distill.tmpl", data); err != nil {
+		return "", fmt.Errorf("execute skill_distill.tmpl: %w", err)
 	}
 	return strings.TrimSpace(buf.String()), nil
 }

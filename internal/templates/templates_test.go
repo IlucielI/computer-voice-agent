@@ -151,3 +151,21 @@ func TestLoadSchema_NotFound(t *testing.T) {
 		t.Fatal("expected error for nonexistent schema, got nil")
 	}
 }
+
+func TestRenderSkillDistillPrompt(t *testing.T) {
+	prompt, err := templates.RenderSkillDistillPrompt(templates.SkillDistillData{
+		Instruction: "check PR status and summarize",
+		History: []templates.HistoryStep{
+			{Step: 1, Action: "shell", Observation: "PR #42 open"},
+			{Step: 2, Action: "respond", Status: "Summarizing PR"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error rendering skill_distill.tmpl: %v", err)
+	}
+	for _, want := range []string{"SKILL.md", "name:", "description:", "check PR status and summarize", "PR #42 open"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("expected prompt to contain %q, got:\n%s", want, prompt)
+		}
+	}
+}
