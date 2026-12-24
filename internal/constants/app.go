@@ -29,6 +29,9 @@ const (
 	DefaultUISettlePollMS      = 50
 	DefaultWaitActionMS        = 500
 	DefaultCDPPort             = 9222
+	DefaultCDPHost             = "127.0.0.1"
+	CDPVersionPath             = "/json/version"
+	DefaultCDPProbeTimeoutMs   = 1500
 	DefaultEmbeddingModel      = "cf/@cf/baai/bge-m3"
 	DefaultEmbeddingDimension  = 1024
 	DefaultMaxEmbeddingWorkers = 4
