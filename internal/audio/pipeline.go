@@ -147,6 +147,7 @@ type VoicePipelineConfig struct {
 	Verifier         SpeakerVerifier
 	Transcriber      Transcriber
 	HangoverFrames   int
+	MinSpeechRMS     float64
 	FollowUpDuration time.Duration
 	OnCommand        func(ctx context.Context, command string)
 	OnInterrupt      func()
@@ -164,6 +165,7 @@ type VoicePipeline struct {
 	transcriber      Transcriber
 	matcher          *WakeWordMatcher
 	hangoverFrames   int
+	minSpeechRMS     float64
 	followUpDuration time.Duration
 	onCommand        func(ctx context.Context, command string)
 	onInterrupt      func()
@@ -214,6 +216,7 @@ func NewVoicePipeline(cfg VoicePipelineConfig) (*VoicePipeline, error) {
 		transcriber:      cfg.Transcriber,
 		matcher:          NewWakeWordMatcher(audioCfg.WakeWord, audioCfg.WakeWordAliases),
 		hangoverFrames:   hangover,
+		minSpeechRMS:     cfg.MinSpeechRMS,
 		followUpDuration: followUp,
 		onCommand:        cfg.OnCommand,
 		onInterrupt:      cfg.OnInterrupt,
