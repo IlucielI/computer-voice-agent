@@ -52,19 +52,29 @@ func streamMalgoDevice(ctx context.Context, deviceType malgo.DeviceType, sampleR
 	cfg.PeriodSizeInMilliseconds = frameMs
 	cfg.Alsa.NoMMap = 1
 
+	targetBytes := int(sampleRate) * int(channels) * 2 * int(frameMs) / 1000
+	if targetBytes <= 0 {
+		targetBytes = constants.AudioFrameBytes
+	}
+
 	out := make(chan []byte, 64)
+	var pending []byte
 	callbacks := malgo.DeviceCallbacks{
 		Data: func(_, inputSamples []byte, _ uint32) {
 			if len(inputSamples) == 0 || ctx.Err() != nil {
 				return
 			}
-			frame := make([]byte, len(inputSamples))
-			copy(frame, inputSamples)
-			select {
-			case out <- frame:
-			case <-ctx.Done():
-			default:
-				// Drop frame if consumer is temporarily behind to avoid blocking audio thread.
+			pending = append(pending, inputSamples...)
+			var frames [][]byte
+			frames, pending = drainFixedFrames(pending, targetBytes)
+			for _, frame := range frames {
+				select {
+				case out <- frame:
+				case <-ctx.Done():
+					return
+				default:
+					// Drop frame if consumer is temporarily behind to avoid blocking audio thread.
+				}
 			}
 		},
 	}
@@ -92,6 +102,27 @@ func streamMalgoDevice(ctx context.Context, deviceType malgo.DeviceType, sampleR
 	}()
 
 	return out, nil
+}
+
+func drainFixedFrames(pending []byte, frameBytes int) ([][]byte, []byte) {
+	if frameBytes <= 0 || len(pending) < frameBytes {
+		return nil, pending
+	}
+	count := len(pending) / frameBytes
+	frames := make([][]byte, 0, count)
+	offset := 0
+	for i := 0; i < count; i++ {
+		frame := make([]byte, frameBytes)
+		copy(frame, pending[offset:offset+frameBytes])
+		frames = append(frames, frame)
+		offset += frameBytes
+	}
+	rem := len(pending) - offset
+	if rem == 0 {
+		return frames, pending[:0]
+	}
+	copy(pending[:rem], pending[offset:])
+	return frames, pending[:rem]
 }
 
 // MalgoPlayer plays WAV or raw S16LE PCM audio bytes and aborts immediately on ctx cancel.

@@ -557,3 +557,18 @@ func TestParseAudioPayload(t *testing.T) {
 		t.Fatal("expected error for truncated MP3 payload")
 	}
 }
+
+func TestDrainFixedFrames(t *testing.T) {
+	var pending []byte
+	pending = append(pending, make([]byte, 1024)...) // e.g. PipeWire 512-sample callback
+	frames, pending := drainFixedFrames(pending, 640)
+	if len(frames) != 1 || len(frames[0]) != 640 || len(pending) != 384 {
+		t.Fatalf("unexpected first drain: frames=%d rem=%d", len(frames), len(pending))
+	}
+
+	pending = append(pending, make([]byte, 1024)...)
+	frames, pending = drainFixedFrames(pending, 640)
+	if len(frames) != 2 || len(pending) != 128 {
+		t.Fatalf("unexpected second drain: frames=%d rem=%d", len(frames), len(pending))
+	}
+}
