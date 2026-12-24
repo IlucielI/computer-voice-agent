@@ -2,7 +2,9 @@ package audio
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -306,6 +308,8 @@ func (p *VoicePipeline) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("start recorder stream: %w", err)
 	}
+	p.debugLog("voice pipeline started", "stt_model", p.cfg.STTModel, "wake_word", p.cfg.WakeWord)
+	loggedFirst := false
 
 	for {
 		select {
@@ -315,6 +319,11 @@ func (p *VoicePipeline) Run(ctx context.Context) error {
 			if !ok {
 				p.flushRemaining(ctx)
 				return ctx.Err()
+			}
+			if !loggedFirst {
+				loggedFirst = true
+				_, peak, rms, _ := normalizePCMForSTT(frame)
+				p.debugLog("first audio frame", "bytes", len(frame), "peak", peak, "rms", int(rms))
 			}
 			p.handleFrame(ctx, frame)
 		}
@@ -428,9 +437,10 @@ func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpea
 	if len(pcm) == 0 || ctx.Err() != nil {
 		return
 	}
+	normPCM, peak, rms, gain := normalizePCMForSTT(pcm)
 	bytesPerSec := int64(constants.AudioSampleRate * constants.AudioChannels * (constants.AudioBitsPerSample / 8))
 	audioMs := int64(len(pcm)) * 1000 / bytesPerSec
-	p.debugLog("vad speech segment", "pcm_bytes", len(pcm), "audio_ms", audioMs, "from_speaking", fromSpeaking)
+	p.debugLog("vad speech segment", "pcm_bytes", len(pcm), "audio_ms", audioMs, "from_speaking", fromSpeaking, "peak", peak, "rms", int(rms), "gain", fmt.Sprintf("%.2fx", gain))
 
 	verified, err := p.verifier.Verify(ctx, pcm)
 	if err != nil || !verified {
@@ -438,7 +448,7 @@ func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpea
 		return
 	}
 
-	wav := EncodePCMToWAV(pcm, constants.AudioSampleRate, constants.AudioChannels, constants.AudioBitsPerSample)
+	wav := EncodePCMToWAV(normPCM, constants.AudioSampleRate, constants.AudioChannels, constants.AudioBitsPerSample)
 	sttStart := time.Now()
 	transcript, err := p.transcriber.Transcribe(ctx, wav, p.cfg.STTModel)
 	sttMs := time.Since(sttStart).Milliseconds()
@@ -501,4 +511,47 @@ func (p *VoicePipeline) playListeningEarcon(ctx context.Context) {
 		return
 	}
 	_ = p.player.Play(ctx, chime)
+}
+
+func normalizePCMForSTT(pcm []byte) ([]byte, int, float64, float64) {
+	samples := len(pcm) / 2
+	if samples == 0 {
+		return pcm, 0, 0, 1.0
+	}
+
+	var peak int
+	var sumSq float64
+	for i := 0; i < samples; i++ {
+		val := int(int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2]))) // #nosec G115 -- signed 16-bit PCM sample
+		absVal := val
+		if absVal < 0 {
+			absVal = -absVal
+		}
+		if absVal > peak {
+			peak = absVal
+		}
+		sumSq += float64(val) * float64(val)
+	}
+	rms := math.Sqrt(sumSq / float64(samples))
+
+	if peak < 120 || peak >= 16384 {
+		return pcm, peak, rms, 1.0
+	}
+
+	gain := 20000.0 / float64(peak)
+	if gain > 16.0 {
+		gain = 16.0
+	}
+
+	out := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		val := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:i*2+2]))) * gain // #nosec G115 -- signed 16-bit PCM sample
+		if val > 32767 {
+			val = 32767
+		} else if val < -32768 {
+			val = -32768
+		}
+		binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(int16(val))) // #nosec G115 -- clamped to int16 bounds
+	}
+	return out, peak, rms, gain
 }
