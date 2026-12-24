@@ -4,6 +4,7 @@ package ui
 
 import (
 	"context"
+	goruntime "runtime"
 	"sync"
 
 	"github.com/getlantern/systray"
@@ -66,13 +67,19 @@ func (h *WailsHUD) Snapshot() HUDStateSnapshot {
 	return h.state.Snapshot()
 }
 
-// Run starts the system tray and Wails floating HUD window until ctx is canceled.
+// Run starts the Wails floating HUD window (and system tray on non-Linux) until ctx is canceled.
 func (h *WailsHUD) Run(ctx context.Context) error {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+
 	done := make(chan struct{})
 	defer close(done)
-	defer systray.Quit()
 
-	go systray.Run(func() { h.onTrayReady(ctx) }, func() {})
+	useTray := goruntime.GOOS != "linux"
+	if useTray {
+		defer systray.Quit()
+		go systray.Run(func() { h.onTrayReady(ctx) }, func() {})
+	}
 
 	go func() {
 		select {
@@ -83,7 +90,9 @@ func (h *WailsHUD) Run(ctx context.Context) error {
 			if appCtx != nil {
 				runtime.Quit(appCtx)
 			}
-			systray.Quit()
+			if useTray {
+				systray.Quit()
+			}
 		case <-done:
 		}
 	}()
