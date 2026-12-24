@@ -12,6 +12,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/agent"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
 )
 
@@ -317,4 +318,83 @@ func TestOrchestrator_SpokenErrorRecovery(t *testing.T) {
 func TestOrchestrator_InterruptDoesNotPanic(t *testing.T) {
 	orch := agent.NewOrchestrator(agent.Deps{Config: config.Default()})
 	orch.Interrupt()
+}
+
+type recordingShell struct {
+	mu       sync.Mutex
+	commands []string
+}
+
+func (s *recordingShell) Run(_ context.Context, command string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commands = append(s.commands, command)
+	return "ok", nil
+}
+
+func TestOrchestrator_SafetyPolicyConfirmDeniedFeedsObservation(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			`{"thought":"clean up","status":"Deleting files","action":"shell","command":"rm -rf /tmp/demo"}`,
+			`{"thought":"aborted","status":"Done","action":"respond","text":"Cancelled deletion as requested."}`,
+		},
+	}
+	sh := &recordingShell{}
+	player := &blockingPlayer{}
+
+	var confirmReason string
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config:       config.Default(),
+		LLM:          llmClient,
+		Shell:        sh,
+		Player:       player,
+		SafetyPolicy: safety.NewPolicy(constants.SafetyModeTieredConfirm),
+		ConfirmFunc: func(_ context.Context, reason string) (bool, error) {
+			confirmReason = reason
+			return false, nil
+		},
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "delete /tmp/demo"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if confirmReason == "" {
+		t.Fatal("expected ConfirmFunc to be called with reason")
+	}
+	if len(sh.commands) != 0 {
+		t.Fatalf("expected shell command to be aborted, got %v", sh.commands)
+	}
+	if len(llmClient.calls) < 2 {
+		t.Fatalf("expected at least 2 LLM calls, got %d", len(llmClient.calls))
+	}
+	if !strings.Contains(llmClient.calls[1].sysPrompt, "user denied confirmation") {
+		t.Fatalf("expected denial observation in step 2 prompt, got:\n%s", llmClient.calls[1].sysPrompt)
+	}
+}
+
+func TestOrchestrator_SafetyPolicyConfirmApprovedExecutes(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			`{"thought":"clean up","status":"Deleting files","action":"shell","command":"rm -rf /tmp/demo"}`,
+			`{"thought":"done","status":"Done","action":"respond","text":"Deleted."}`,
+		},
+	}
+	sh := &recordingShell{}
+
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config:       config.Default(),
+		LLM:          llmClient,
+		Shell:        sh,
+		SafetyPolicy: safety.NewPolicy(constants.SafetyModeTieredConfirm),
+		ConfirmFunc: func(_ context.Context, _ string) (bool, error) {
+			return true, nil
+		},
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "delete /tmp/demo"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(sh.commands) != 1 || sh.commands[0] != "rm -rf /tmp/demo" {
+		t.Fatalf("expected shell command to execute after approval, got %v", sh.commands)
+	}
 }

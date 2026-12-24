@@ -17,6 +17,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
 	"github.com/IlucielI/computer-voice-agent/internal/pkg/lockfile"
+	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
 	"github.com/IlucielI/computer-voice-agent/internal/ui"
@@ -161,6 +162,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		Browser:       browserDriver,
 		Shell:         shellExec,
 		HUD:           &hudSync{runner: r},
+		SafetyPolicy:  safety.NewPolicy(deps.Config.Agent.SafetyMode),
 		ImmediateAck:  r.playImmediateAck,
 		OnSpeakDone:   func() { r.pipeline.OpenFollowUpWindow() },
 	})

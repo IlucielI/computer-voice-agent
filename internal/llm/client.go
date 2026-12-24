@@ -4,11 +4,13 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -93,6 +95,18 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 	}
 }
 
+// WithRetry configures retry attempts and base backoff delay for 429/5xx responses.
+func WithRetry(maxAttempts int, baseDelay time.Duration) ClientOption {
+	return func(c *OpenAIClient) {
+		if maxAttempts > 0 {
+			c.maxAttempts = maxAttempts
+		}
+		if baseDelay > 0 {
+			c.retryBaseDelay = baseDelay
+		}
+	}
+}
+
 // OpenAIClient implements Client against any OpenAI-compatible base_url.
 type OpenAIClient struct {
 	baseURL              string
@@ -104,16 +118,20 @@ type OpenAIClient struct {
 	actionSchema         json.RawMessage
 	sttLanguage          string
 	ttsFormat            string
+	maxAttempts          int
+	retryBaseDelay       time.Duration
 	httpClient           *http.Client
 }
 
 // NewOpenAIClient constructs an OpenAI-compatible client.
 func NewOpenAIClient(baseURL, apiKey, model string, opts ...ClientOption) *OpenAIClient {
 	c := &OpenAIClient{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		apiKey:    apiKey,
-		model:     strings.TrimSpace(model),
-		ttsFormat: constants.DefaultTTSFormat,
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		apiKey:         apiKey,
+		model:          strings.TrimSpace(model),
+		ttsFormat:      constants.DefaultTTSFormat,
+		maxAttempts:    constants.DefaultLLMMaxAttempts,
+		retryBaseDelay: time.Duration(constants.DefaultLLMRetryBaseMs) * time.Millisecond,
 		httpClient: &http.Client{
 			Timeout: constants.DefaultLLMTimeoutSeconds * time.Second,
 		},
@@ -221,23 +239,44 @@ func (c *OpenAIClient) Plan(ctx context.Context, systemPrompt, userPrompt string
 
 	messages := buildPlanMessages(systemPrompt, userPrompt, screenshotPNG)
 	respFmt := c.buildResponseFormat()
+	attempts := c.effectiveMaxAttempts()
 
 	var lastErr error
-	for _, model := range models {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepWithBackoff(ctx, c.effectiveRetryBaseDelay(), attempt-1); err != nil {
+				return "", err
+			}
 		}
-		reply, err := c.planWithModel(ctx, model, messages, respFmt)
+		reply, retryable, err := c.planRound(ctx, models, messages, respFmt)
 		if err == nil {
 			return reply, nil
 		}
 		lastErr = err
-		if !isRetryableError(err) {
+		if !retryable {
 			return "", err
 		}
 	}
 
 	return "", fmt.Errorf("all models failed: %w", lastErr)
+}
+
+func (c *OpenAIClient) planRound(ctx context.Context, models []string, messages []chatMessage, respFmt *responseFormat) (string, bool, error) {
+	var lastErr error
+	for _, model := range models {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		reply, err := c.planWithModel(ctx, model, messages, respFmt)
+		if err == nil {
+			return reply, false, nil
+		}
+		lastErr = err
+		if !isRetryableError(err) {
+			return "", false, err
+		}
+	}
+	return "", isRetryableHTTPStatusErr(lastErr), lastErr
 }
 
 func (c *OpenAIClient) planWithModel(ctx context.Context, model string, messages []chatMessage, respFmt *responseFormat) (string, error) {
@@ -342,7 +381,7 @@ func (c *OpenAIClient) TranscribeWithLanguage(ctx context.Context, wavAudio []by
 		return "", fmt.Errorf("close multipart writer: %w", err)
 	}
 
-	raw, err := c.doPost(ctx, constants.EndpointAudioTranscriptions, writer.FormDataContentType(), &buf)
+	raw, err := c.doPostWithRetry(ctx, constants.EndpointAudioTranscriptions, writer.FormDataContentType(), buf.Bytes())
 	if err != nil {
 		return "", err
 	}
@@ -373,15 +412,40 @@ func (c *OpenAIClient) SpeakWithFormat(ctx context.Context, text, model, voice, 
 	if err != nil {
 		return nil, fmt.Errorf("marshal speech request: %w", err)
 	}
-	return c.postJSON(ctx, constants.EndpointAudioSpeech, body)
+	return c.postJSONWithRetry(ctx, constants.EndpointAudioSpeech, body)
 }
 
 func (c *OpenAIClient) postJSON(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
-	return c.doPost(ctx, endpoint, "application/json", bytes.NewReader(body))
+	return c.doPost(ctx, endpoint, "application/json", body)
 }
 
-func (c *OpenAIClient) doPost(ctx context.Context, endpoint, contentType string, body io.Reader) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+endpoint, body)
+func (c *OpenAIClient) postJSONWithRetry(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+	return c.doPostWithRetry(ctx, endpoint, "application/json", body)
+}
+
+func (c *OpenAIClient) doPostWithRetry(ctx context.Context, endpoint, contentType string, body []byte) ([]byte, error) {
+	attempts := c.effectiveMaxAttempts()
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepWithBackoff(ctx, c.effectiveRetryBaseDelay(), attempt-1); err != nil {
+				return nil, err
+			}
+		}
+		raw, err := c.doPost(ctx, endpoint, contentType, body)
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+		if !isRetryableHTTPStatusErr(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *OpenAIClient) doPost(ctx context.Context, endpoint, contentType string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request %s: %w", endpoint, err)
 	}
@@ -418,6 +482,47 @@ func isRetryableError(err error) bool {
 		return upErr.statusCode == http.StatusTooManyRequests || upErr.statusCode >= http.StatusInternalServerError
 	}
 	return true
+}
+
+func isRetryableHTTPStatusErr(err error) bool {
+	var upErr *upstreamError
+	if errors.As(err, &upErr) {
+		return upErr.statusCode == http.StatusTooManyRequests || upErr.statusCode >= http.StatusInternalServerError
+	}
+	return false
+}
+
+func (c *OpenAIClient) effectiveMaxAttempts() int {
+	if c.maxAttempts > 0 {
+		return c.maxAttempts
+	}
+	return constants.DefaultLLMMaxAttempts
+}
+
+func (c *OpenAIClient) effectiveRetryBaseDelay() time.Duration {
+	if c.retryBaseDelay > 0 {
+		return c.retryBaseDelay
+	}
+	return time.Duration(constants.DefaultLLMRetryBaseMs) * time.Millisecond
+}
+
+func sleepWithBackoff(ctx context.Context, baseDelay time.Duration, attempt int) error {
+	delay := baseDelay << attempt
+	jitterMax := delay / 2
+	if jitterMax > 0 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(jitterMax))); err == nil {
+			delay += time.Duration(n.Int64())
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func cleanModelList(models []string) []string {

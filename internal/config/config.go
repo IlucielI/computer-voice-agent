@@ -27,6 +27,8 @@ const (
 	envAudioTTSModel           = "AUDIO_TTS_MODEL"
 	envAudioTTSVoice           = "AUDIO_TTS_VOICE"
 	envAudioTTSFormat          = "AUDIO_TTS_FORMAT"
+	envObservabilityLogLevel   = "OBS_LOG_LEVEL"
+	envObservabilityLogDir     = "OBS_LOG_DIR"
 )
 
 // ProviderConfig holds OpenAI-compatible endpoint settings.
@@ -74,12 +76,19 @@ type BrowserConfig struct {
 	Headless bool `yaml:"headless"`
 }
 
+// ObservabilityConfig holds structured logging and telemetry settings.
+type ObservabilityConfig struct {
+	LogLevel string `yaml:"log_level"`
+	LogDir   string `yaml:"log_dir"`
+}
+
 // Config is the root local configuration loaded from ~/.config/computer-voice-agent/config.yaml.
 type Config struct {
-	LLM     ProviderConfig `yaml:"llm"`
-	Audio   AudioConfig    `yaml:"audio"`
-	Agent   AgentConfig    `yaml:"agent"`
-	Browser BrowserConfig  `yaml:"browser"`
+	LLM           ProviderConfig      `yaml:"llm"`
+	Audio         AudioConfig         `yaml:"audio"`
+	Agent         AgentConfig         `yaml:"agent"`
+	Browser       BrowserConfig       `yaml:"browser"`
+	Observability ObservabilityConfig `yaml:"observability"`
 }
 
 // Default returns sensible baseline defaults for local execution.
@@ -115,6 +124,10 @@ func Default() Config {
 		Browser: BrowserConfig{
 			CDPPort:  constants.DefaultCDPPort,
 			Headless: false,
+		},
+		Observability: ObservabilityConfig{
+			LogLevel: constants.DefaultLogLevel,
+			LogDir:   constants.DefaultLogDir,
 		},
 	}
 }
@@ -244,6 +257,8 @@ func applyEnvOverrides(cfg *Config) {
 		{envAudioTTSModel, &cfg.Audio.TTSModel},
 		{envAudioTTSVoice, &cfg.Audio.TTSVoice},
 		{envAudioTTSFormat, &cfg.Audio.TTSFormat},
+		{envObservabilityLogLevel, &cfg.Observability.LogLevel},
+		{envObservabilityLogDir, &cfg.Observability.LogDir},
 	}
 	for _, item := range stringOverrides {
 		if val := strings.TrimSpace(os.Getenv(item.envKey)); val != "" {
@@ -279,6 +294,7 @@ func applyDefaults(cfg *Config) {
 	if cfg.Browser.CDPPort <= 0 {
 		cfg.Browser.CDPPort = def.Browser.CDPPort
 	}
+	applyObservabilityDefaults(&cfg.Observability, def.Observability)
 }
 
 func applyLLMDefaults(llm *ProviderConfig, def ProviderConfig) {
@@ -350,5 +366,14 @@ func applyAgentDefaults(agent *AgentConfig, def AgentConfig) {
 	}
 	if agent.MemoryWindow <= 0 {
 		agent.MemoryWindow = def.MemoryWindow
+	}
+}
+
+func applyObservabilityDefaults(obs *ObservabilityConfig, def ObservabilityConfig) {
+	if obs.LogLevel == "" {
+		obs.LogLevel = def.LogLevel
+	}
+	if obs.LogDir == "" {
+		obs.LogDir = def.LogDir
 	}
 }

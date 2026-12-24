@@ -16,6 +16,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
 	"github.com/IlucielI/computer-voice-agent/internal/templates"
@@ -49,6 +50,8 @@ type Deps struct {
 	Browser       browser.Driver
 	Shell         shell.Executor
 	HUD           ui.HUD
+	SafetyPolicy  safety.Evaluator
+	ConfirmFunc   func(ctx context.Context, reason string) (bool, error)
 	ImmediateAck  func(ctx context.Context)
 	OnSpeakDone   func()
 }
@@ -153,6 +156,13 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 			return o.finishInstruction(ctx, instruction, act, statusMsg)
 		}
 
+		if deniedStep, allowed, err := o.checkSafety(ctx, step, act); err != nil {
+			return err
+		} else if !allowed {
+			stepHistory = append(stepHistory, *deniedStep)
+			continue
+		}
+
 		o.speakProgress(ctx, act.Status)
 
 		obs, nextScreenshot, err := o.dispatch(ctx, act)
@@ -189,6 +199,82 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 	err := fmt.Errorf("max steps (%d) reached without completion", maxSteps)
 	o.speakError(ctx, err)
 	return err
+}
+
+func (o *Orchestrator) checkSafety(ctx context.Context, step int, act Action) (*templates.HistoryStep, bool, error) {
+	if o.deps.SafetyPolicy == nil {
+		return nil, true, nil
+	}
+
+	decision := o.deps.SafetyPolicy.Evaluate(safety.ActionInput{
+		Action:  act.Action,
+		Command: act.Command,
+		URL:     act.URL,
+		Text:    act.Text,
+	})
+	if decision.Risk == constants.RiskSafe {
+		return nil, true, nil
+	}
+	if decision.Risk == constants.RiskBlocked {
+		return &templates.HistoryStep{
+			Step:    step,
+			Action:  string(act.Action),
+			Status:  act.Status,
+			Thought: act.Thought,
+			Error:   fmt.Sprintf("blocked by safety policy: %s", decision.Reason),
+		}, false, nil
+	}
+
+	if o.deps.ConfirmFunc == nil {
+		return &templates.HistoryStep{
+			Step:    step,
+			Action:  string(act.Action),
+			Status:  act.Status,
+			Thought: act.Thought,
+			Error:   fmt.Sprintf("action denied: confirmation required (%s) but no confirmation handler configured", decision.Reason),
+		}, false, nil
+	}
+
+	o.cancelProgressSpeech()
+	o.setHUD(constants.StateActing, "Confirm: "+decision.Reason)
+	if err := o.speak(ctx, fmt.Sprintf("Confirmation required: %s. Please confirm.", decision.Reason)); err != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+
+	if o.deps.ConfirmFunc == nil {
+		return &templates.HistoryStep{
+			Step:        step,
+			Action:      string(act.Action),
+			Status:      act.Status,
+			Thought:     act.Thought,
+			Observation: fmt.Sprintf("action denied: confirmation required (%s) but no confirmation handler configured", decision.Reason),
+		}, false, nil
+	}
+
+	confirmed, err := o.deps.ConfirmFunc(ctx, decision.Reason)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return &templates.HistoryStep{
+			Step:    step,
+			Action:  string(act.Action),
+			Status:  act.Status,
+			Thought: act.Thought,
+			Error:   fmt.Sprintf("confirmation error: %v", err),
+		}, false, nil
+	}
+	if !confirmed {
+		return &templates.HistoryStep{
+			Step:        step,
+			Action:      string(act.Action),
+			Status:      act.Status,
+			Thought:     act.Thought,
+			Observation: fmt.Sprintf("user denied confirmation: %s", decision.Reason),
+		}, false, nil
+	}
+
+	return nil, true, nil
 }
 
 func (o *Orchestrator) finishInstruction(ctx context.Context, instruction string, act Action, statusMsg string) error {

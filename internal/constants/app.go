@@ -49,6 +49,37 @@ const (
 	DefaultEmbeddingModel      = "cf/@cf/baai/bge-m3"
 	DefaultEmbeddingDimension  = 1024
 	DefaultMaxEmbeddingWorkers = 4
+
+	DefaultLogLevel      = "info"
+	DefaultLogDir        = "~/.local/share/computer-voice-agent/logs"
+	DefaultLogFile       = "agent.log"
+	DefaultLogMaxBytes   = 10 * 1024 * 1024
+	DefaultLogMaxBackups = 3
+)
+
+// RiskLevel classifies the safety risk of a planned agent action.
+type RiskLevel string
+
+const (
+	RiskSafe            RiskLevel = "safe"
+	RiskConfirmRequired RiskLevel = "confirm_required"
+	RiskBlocked         RiskLevel = "blocked"
+)
+
+// Observability telemetry stage names.
+const (
+	StageVAD  = "vad"
+	StageSTT  = "stt"
+	StagePlan = "plan"
+	StageAct  = "act"
+	StageTTS  = "tts"
+)
+
+// Doctor check status values.
+const (
+	CheckStatusPass = "PASS"
+	CheckStatusWarn = "WARN"
+	CheckStatusFail = "FAIL"
 )
 
 // BargeInMode defines how voice interruption during TTS playback is triggered.
