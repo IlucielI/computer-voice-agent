@@ -18,9 +18,25 @@ var schemaFS embed.FS
 
 var parsedPrompts = template.Must(template.ParseFS(promptFS, "prompts/*.tmpl"))
 
+// HistoryStep records a single completed ReAct step for prompt context.
+type HistoryStep struct {
+	Step        int
+	Action      string
+	Status      string
+	Thought     string
+	Observation string
+	Error       string
+}
+
 // AgentSystemData holds optional context parameters for agent_system.tmpl.
 type AgentSystemData struct {
-	OS string
+	OS           string
+	Workdir      string
+	ActiveWindow string
+	Clipboard    string
+	StepNumber   int
+	MaxSteps     int
+	History      []HistoryStep
 }
 
 // RenderAgentSystemPrompt renders the control-plane system prompt template.
