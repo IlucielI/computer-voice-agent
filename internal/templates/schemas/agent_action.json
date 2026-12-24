@@ -3,11 +3,15 @@
   "title": "AgentAction",
   "type": "object",
   "additionalProperties": false,
-  "required": ["action", "thought"],
+  "required": ["thought", "status", "action"],
   "properties": {
     "thought": {
       "type": "string",
       "description": "Brief reasoning based on current screen, accessibility, or tool state"
+    },
+    "status": {
+      "type": "string",
+      "description": "Concise 3-6 word live progress update for HUD and async TTS, matching the user's language"
     },
     "action": {
       "type": "string",
@@ -20,29 +24,53 @@
         "browser_open",
         "browser_click",
         "browser_type",
+        "observe_screen",
         "wait",
-        "respond"
-      ]
+        "respond",
+        "done"
+      ],
+      "description": "The next ReAct action to execute"
     },
     "x": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Horizontal screen coordinate for click or scroll"
     },
     "y": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Vertical screen coordinate for click or scroll"
+    },
+    "dx": {
+      "type": "integer",
+      "description": "Horizontal scroll delta"
+    },
+    "dy": {
+      "type": "integer",
+      "description": "Vertical scroll delta"
     },
     "text": {
-      "type": "string"
+      "type": "string",
+      "description": "Text to type or final spoken response for respond"
     },
     "command": {
-      "type": "string"
+      "type": "string",
+      "description": "Shell command to execute"
     },
     "url": {
-      "type": "string"
+      "type": "string",
+      "description": "URL to open in browser"
     },
     "selector": {
-      "type": "string"
+      "type": "string",
+      "description": "CSS or DOM selector for browser actions"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Key combination for hotkey action"
     }
   }
 }
