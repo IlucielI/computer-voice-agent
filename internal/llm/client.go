@@ -4,12 +4,19 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/IlucielI/computer-voice-agent/internal/config"
+	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/templates"
 )
 
 // Client defines the unified OpenAI-compatible AI interface.
@@ -19,34 +26,157 @@ type Client interface {
 	Speak(ctx context.Context, text, model, voice string) ([]byte, error)
 }
 
-// OpenAIClient implements Client against any OpenAI-compatible base_url.
-type OpenAIClient struct {
-	baseURL    string
-	apiKey     string
-	model      string
-	httpClient *http.Client
-}
+// ClientOption configures optional behavior on OpenAIClient.
+type ClientOption func(*OpenAIClient)
 
-// NewOpenAIClient constructs an OpenAI-compatible client.
-func NewOpenAIClient(baseURL, apiKey, model string) *OpenAIClient {
-	return &OpenAIClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
-		model:   model,
-		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
-		},
+// WithVisionModel sets the primary model used when a screenshot is attached.
+func WithVisionModel(model string) ClientOption {
+	return func(c *OpenAIClient) {
+		c.visionModel = strings.TrimSpace(model)
 	}
 }
 
+// WithFallbackModels sets ordered fallback models for text planning requests.
+func WithFallbackModels(models ...string) ClientOption {
+	return func(c *OpenAIClient) {
+		c.fallbackModels = cleanModelList(models)
+	}
+}
+
+// WithVisionFallbackModels sets ordered fallback models for vision planning requests.
+func WithVisionFallbackModels(models ...string) ClientOption {
+	return func(c *OpenAIClient) {
+		c.visionFallbackModels = cleanModelList(models)
+	}
+}
+
+// WithActionSchema enables structured JSON schema output (response_format) on Plan calls.
+func WithActionSchema(schemaRaw []byte) ClientOption {
+	return func(c *OpenAIClient) {
+		if len(schemaRaw) > 0 && json.Valid(schemaRaw) {
+			c.actionSchema = json.RawMessage(append([]byte(nil), schemaRaw...))
+		}
+	}
+}
+
+// WithSTTLanguage sets the default language hint sent to /audio/transcriptions.
+func WithSTTLanguage(lang string) ClientOption {
+	return func(c *OpenAIClient) {
+		c.sttLanguage = strings.TrimSpace(lang)
+	}
+}
+
+// WithTTSFormat sets the default response_format ("wav" or "pcm") for /audio/speech.
+func WithTTSFormat(format string) ClientOption {
+	return func(c *OpenAIClient) {
+		if trimmed := strings.TrimSpace(format); trimmed != "" {
+			c.ttsFormat = trimmed
+		}
+	}
+}
+
+// WithTimeout sets the HTTP client timeout.
+func WithTimeout(timeout time.Duration) ClientOption {
+	return func(c *OpenAIClient) {
+		if timeout > 0 {
+			c.httpClient.Timeout = timeout
+		}
+	}
+}
+
+// WithHTTPClient replaces the underlying HTTP client.
+func WithHTTPClient(hc *http.Client) ClientOption {
+	return func(c *OpenAIClient) {
+		if hc != nil {
+			c.httpClient = hc
+		}
+	}
+}
+
+// OpenAIClient implements Client against any OpenAI-compatible base_url.
+type OpenAIClient struct {
+	baseURL              string
+	apiKey               string
+	model                string
+	fallbackModels       []string
+	visionModel          string
+	visionFallbackModels []string
+	actionSchema         json.RawMessage
+	sttLanguage          string
+	ttsFormat            string
+	httpClient           *http.Client
+}
+
+// NewOpenAIClient constructs an OpenAI-compatible client.
+func NewOpenAIClient(baseURL, apiKey, model string, opts ...ClientOption) *OpenAIClient {
+	c := &OpenAIClient{
+		baseURL:   strings.TrimRight(baseURL, "/"),
+		apiKey:    apiKey,
+		model:     strings.TrimSpace(model),
+		ttsFormat: constants.DefaultTTSFormat,
+		httpClient: &http.Client{
+			Timeout: constants.DefaultLLMTimeoutSeconds * time.Second,
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// NewOpenAIClientFromConfig builds an OpenAIClient from ProviderConfig with the embedded agent_action schema.
+func NewOpenAIClientFromConfig(cfg config.ProviderConfig, opts ...ClientOption) (*OpenAIClient, error) {
+	schemaRaw, err := templates.LoadSchema(constants.SchemaAgentAction)
+	if err != nil {
+		return nil, fmt.Errorf("load action schema: %w", err)
+	}
+
+	baseOpts := []ClientOption{
+		WithVisionModel(cfg.VisionModel),
+		WithFallbackModels(cfg.FallbackModels...),
+		WithVisionFallbackModels(cfg.VisionFallbackModels...),
+		WithActionSchema(schemaRaw),
+	}
+	if cfg.TimeoutSeconds > 0 {
+		baseOpts = append(baseOpts, WithTimeout(time.Duration(cfg.TimeoutSeconds)*time.Second))
+	}
+	baseOpts = append(baseOpts, opts...)
+
+	return NewOpenAIClient(cfg.BaseURL, cfg.APIKey, cfg.Model, baseOpts...), nil
+}
+
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model          string          `json:"model"`
+	Messages       []chatMessage   `json:"messages"`
+	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 }
 
 type chatMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
+}
+
+type contentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *imageURLPart `json:"image_url,omitempty"`
+}
+
+type imageURLPart struct {
+	URL string `json:"url"`
+}
+
+type responseFormat struct {
+	Type       string          `json:"type"`
+	JSONSchema *jsonSchemaSpec `json:"json_schema,omitempty"`
+}
+
+type jsonSchemaSpec struct {
+	Name   string          `json:"name"`
+	Strict bool            `json:"strict"`
+	Schema json.RawMessage `json:"schema"`
 }
 
 type chatResponse struct {
@@ -57,20 +187,70 @@ type chatResponse struct {
 	} `json:"choices"`
 }
 
-// Plan sends a chat/vision planning request to /chat/completions.
-func (c *OpenAIClient) Plan(ctx context.Context, systemPrompt, userPrompt string, _ []byte) (string, error) {
+type transcriptionResponse struct {
+	Text string `json:"text"`
+}
+
+type speechRequest struct {
+	Model          string `json:"model"`
+	Voice          string `json:"voice"`
+	Input          string `json:"input"`
+	ResponseFormat string `json:"response_format"`
+}
+
+type upstreamError struct {
+	endpoint   string
+	statusCode int
+	body       string
+}
+
+func (e *upstreamError) Error() string {
+	return fmt.Sprintf("upstream %s returned %d: %s", e.endpoint, e.statusCode, e.body)
+}
+
+// Plan sends a chat or multimodal vision planning request to /chat/completions with ordered model fallback.
+func (c *OpenAIClient) Plan(ctx context.Context, systemPrompt, userPrompt string, screenshotPNG []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	models := c.modelsForPlan(len(screenshotPNG) > 0)
+	if len(models) == 0 {
+		return "", fmt.Errorf("no llm model configured")
+	}
+
+	messages := buildPlanMessages(systemPrompt, userPrompt, screenshotPNG)
+	respFmt := c.buildResponseFormat()
+
+	var lastErr error
+	for _, model := range models {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		reply, err := c.planWithModel(ctx, model, messages, respFmt)
+		if err == nil {
+			return reply, nil
+		}
+		lastErr = err
+		if !isRetryableError(err) {
+			return "", err
+		}
+	}
+
+	return "", fmt.Errorf("all models failed: %w", lastErr)
+}
+
+func (c *OpenAIClient) planWithModel(ctx context.Context, model string, messages []chatMessage, respFmt *responseFormat) (string, error) {
 	payload := chatRequest{
-		Model: c.model,
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
+		Model:          model,
+		Messages:       messages,
+		ResponseFormat: respFmt,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("marshal chat request: %w", err)
 	}
-	raw, err := c.postJSON(ctx, "/chat/completions", body)
+	raw, err := c.postJSON(ctx, constants.EndpointChatCompletions, body)
 	if err != nil {
 		return "", err
 	}
@@ -84,31 +264,128 @@ func (c *OpenAIClient) Plan(ctx context.Context, systemPrompt, userPrompt string
 	return resp.Choices[0].Message.Content, nil
 }
 
-// Transcribe sends audio to /audio/transcriptions (placeholder for multipart implementation).
-func (c *OpenAIClient) Transcribe(_ context.Context, _ []byte, _ string) (string, error) {
-	return "", fmt.Errorf("transcribe not yet wired")
+func (c *OpenAIClient) modelsForPlan(hasScreenshot bool) []string {
+	if hasScreenshot && c.visionModel != "" {
+		return mergeModels(c.visionModel, c.visionFallbackModels)
+	}
+	return mergeModels(c.model, c.fallbackModels)
 }
 
-// Speak synthesizes TTS audio via /audio/speech.
+func (c *OpenAIClient) buildResponseFormat() *responseFormat {
+	if len(c.actionSchema) == 0 {
+		return nil
+	}
+	return &responseFormat{
+		Type: constants.ResponseFormatJSONSchema,
+		JSONSchema: &jsonSchemaSpec{
+			Name:   constants.SchemaAgentAction,
+			Strict: false,
+			Schema: c.actionSchema,
+		},
+	}
+}
+
+func buildPlanMessages(systemPrompt, userPrompt string, screenshotPNG []byte) []chatMessage {
+	var userContent any = userPrompt
+	if len(screenshotPNG) > 0 {
+		encoded := base64.StdEncoding.EncodeToString(screenshotPNG)
+		userContent = []contentPart{
+			{Type: constants.ContentTypeText, Text: userPrompt},
+			{
+				Type: constants.ContentTypeImageURL,
+				ImageURL: &imageURLPart{
+					URL: constants.DataURLPNGPrefix + encoded,
+				},
+			},
+		}
+	}
+
+	return []chatMessage{
+		{Role: constants.RoleSystem, Content: systemPrompt},
+		{Role: constants.RoleUser, Content: userContent},
+	}
+}
+
+// Transcribe sends WAV audio to /audio/transcriptions using the configured default language.
+func (c *OpenAIClient) Transcribe(ctx context.Context, wavAudio []byte, model string) (string, error) {
+	return c.TranscribeWithLanguage(ctx, wavAudio, model, c.sttLanguage)
+}
+
+// TranscribeWithLanguage sends WAV audio as multipart/form-data to /audio/transcriptions.
+func (c *OpenAIClient) TranscribeWithLanguage(ctx context.Context, wavAudio []byte, model, language string) (string, error) {
+	if len(wavAudio) == 0 {
+		return "", fmt.Errorf("empty audio payload")
+	}
+	if strings.TrimSpace(model) == "" {
+		model = constants.DefaultSTTModel
+	}
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+
+	part, err := writer.CreateFormFile(constants.MultipartFieldFile, constants.MultipartAudioFilename)
+	if err != nil {
+		return "", fmt.Errorf("create multipart file: %w", err)
+	}
+	if _, err := part.Write(wavAudio); err != nil {
+		return "", fmt.Errorf("write multipart audio: %w", err)
+	}
+	if err := writer.WriteField(constants.MultipartFieldModel, model); err != nil {
+		return "", fmt.Errorf("write multipart model: %w", err)
+	}
+	if lang := strings.TrimSpace(language); lang != "" {
+		if err := writer.WriteField(constants.MultipartFieldLanguage, lang); err != nil {
+			return "", fmt.Errorf("write multipart language: %w", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("close multipart writer: %w", err)
+	}
+
+	raw, err := c.doPost(ctx, constants.EndpointAudioTranscriptions, writer.FormDataContentType(), &buf)
+	if err != nil {
+		return "", err
+	}
+	var resp transcriptionResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("decode transcription response: %w", err)
+	}
+	return resp.Text, nil
+}
+
+// Speak synthesizes TTS audio via /audio/speech using the configured default format.
 func (c *OpenAIClient) Speak(ctx context.Context, text, model, voice string) ([]byte, error) {
-	payload := map[string]string{
-		"model": model,
-		"voice": voice,
-		"input": text,
+	return c.SpeakWithFormat(ctx, text, model, voice, c.ttsFormat)
+}
+
+// SpeakWithFormat synthesizes TTS audio via /audio/speech with an explicit response_format ("wav" or "pcm").
+func (c *OpenAIClient) SpeakWithFormat(ctx context.Context, text, model, voice, format string) ([]byte, error) {
+	if strings.TrimSpace(format) == "" {
+		format = constants.DefaultTTSFormat
+	}
+	payload := speechRequest{
+		Model:          model,
+		Voice:          voice,
+		Input:          text,
+		ResponseFormat: format,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal speech request: %w", err)
 	}
-	return c.postJSON(ctx, "/audio/speech", body)
+	return c.postJSON(ctx, constants.EndpointAudioSpeech, body)
 }
 
 func (c *OpenAIClient) postJSON(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+endpoint, bytes.NewReader(body))
+	return c.doPost(ctx, endpoint, "application/json", bytes.NewReader(body))
+}
+
+func (c *OpenAIClient) doPost(ctx context.Context, endpoint, contentType string, body io.Reader) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+endpoint, body)
 	if err != nil {
 		return nil, fmt.Errorf("create request %s: %w", endpoint, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
@@ -117,12 +394,46 @@ func (c *OpenAIClient) postJSON(ctx context.Context, endpoint string, body []byt
 		return nil, fmt.Errorf("do request %s: %w", endpoint, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read response %s: %w", endpoint, err)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("upstream %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, &upstreamError{
+			endpoint:   endpoint,
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	return raw, nil
+}
+
+func isRetryableError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var upErr *upstreamError
+	if errors.As(err, &upErr) {
+		return upErr.statusCode == http.StatusTooManyRequests || upErr.statusCode >= http.StatusInternalServerError
+	}
+	return true
+}
+
+func cleanModelList(models []string) []string {
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		if trimmed := strings.TrimSpace(m); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func mergeModels(primary string, fallbacks []string) []string {
+	out := make([]string, 0, 1+len(fallbacks))
+	if trimmed := strings.TrimSpace(primary); trimmed != "" {
+		out = append(out, trimmed)
+	}
+	return append(out, cleanModelList(fallbacks)...)
 }
