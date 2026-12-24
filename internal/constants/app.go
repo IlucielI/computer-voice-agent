@@ -76,3 +76,24 @@ const (
 	ActionRespond       ActionType = "respond"
 	ActionDone          ActionType = "done"
 )
+
+// Audio capture, VAD, and earcon defaults.
+const (
+	AudioSampleRate          = 16000
+	AudioChannels            = 1
+	AudioBitsPerSample       = 16
+	AudioFrameDurationMs     = 20
+	AudioFrameBytes          = 640
+	DefaultVADMode           = 2
+	DefaultVADHangoverFrames = 15
+	DefaultTTSCacheDir       = "tts"
+)
+
+// EarconKind identifies synthesized local feedback chimes.
+type EarconKind string
+
+const (
+	EarconListening EarconKind = "listening"
+	EarconAck       EarconKind = "ack"
+	EarconError     EarconKind = "error"
+)

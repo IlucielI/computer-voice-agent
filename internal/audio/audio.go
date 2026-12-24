@@ -17,3 +17,13 @@ type Player interface {
 type VAD interface {
 	IsSpeech(pcmFrame []byte) bool
 }
+
+// SpeakerVerifier verifies whether a speech segment belongs to an enrolled speaker.
+type SpeakerVerifier interface {
+	Verify(ctx context.Context, pcm16 []byte) (bool, error)
+}
+
+// Transcriber converts WAV audio bytes into text via STT.
+type Transcriber interface {
+	Transcribe(ctx context.Context, wavAudio []byte, model string) (string, error)
+}
