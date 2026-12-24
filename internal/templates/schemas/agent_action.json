@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentAction",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action", "thought"],
+  "properties": {
+    "thought": {
+      "type": "string",
+      "description": "Brief reasoning based on current screen, accessibility, or tool state"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "click",
+        "type",
+        "hotkey",
+        "scroll",
+        "shell",
+        "browser_open",
+        "browser_click",
+        "browser_type",
+        "wait",
+        "respond"
+      ]
+    },
+    "x": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "y": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "text": {
+      "type": "string"
+    },
+    "command": {
+      "type": "string"
+    },
+    "url": {
+      "type": "string"
+    },
+    "selector": {
+      "type": "string"
+    }
+  }
+}
