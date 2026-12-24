@@ -295,11 +295,6 @@ func (r *Runner) Run(ctx context.Context) error {
 			return r.runPanicListener(runCtx)
 		})
 	}
-	if rh, ok := r.hud.(RunnableHUD); ok {
-		r.startWorker(errCh, func() error {
-			return rh.Run(runCtx)
-		})
-	}
 	if r.scheduler != nil {
 		r.startWorker(errCh, func() error {
 			return r.scheduler.Run(runCtx)
@@ -307,13 +302,42 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	var runErr error
-	select {
-	case <-runCtx.Done():
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			runErr = err
+	if rh, ok := r.hud.(RunnableHUD); ok {
+		doneWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-runCtx.Done():
+			case err := <-errCh:
+				if err != nil && !errors.Is(err, context.Canceled) {
+					r.mu.Lock()
+					if runErr == nil {
+						runErr = err
+					}
+					r.mu.Unlock()
+				}
+				cancel()
+			case <-doneWatch:
+			}
+		}()
+
+		if err := rh.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+			r.mu.Lock()
+			if runErr == nil {
+				runErr = err
+			}
+			r.mu.Unlock()
 		}
+		close(doneWatch)
 		cancel()
+	} else {
+		select {
+		case <-runCtx.Done():
+		case err := <-errCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				runErr = err
+			}
+			cancel()
+		}
 	}
 
 	r.wg.Wait()
@@ -321,8 +345,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.orch.Wait()
 	}
 	closeErr := r.Close()
-	if runErr != nil {
-		return runErr
+	r.mu.Lock()
+	finalErr := runErr
+	r.mu.Unlock()
+	if finalErr != nil {
+		return finalErr
 	}
 	return closeErr
 }
