@@ -1,0 +1,461 @@
+package audio
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/IlucielI/computer-voice-agent/internal/config"
+	"github.com/IlucielI/computer-voice-agent/internal/constants"
+)
+
+type tokenSpan struct {
+	word  string
+	start int
+	end   int
+}
+
+// WakeWordMatcher matches a configured wake word and aliases as a case/punctuation-insensitive prefix.
+type WakeWordMatcher struct {
+	patterns [][]string
+}
+
+// NewWakeWordMatcher constructs a matcher from a primary wake word and optional aliases.
+func NewWakeWordMatcher(wakeWord string, aliases []string) *WakeWordMatcher {
+	raw := make([]string, 0, 1+len(aliases))
+	if strings.TrimSpace(wakeWord) != "" {
+		raw = append(raw, wakeWord)
+	}
+	raw = append(raw, aliases...)
+
+	patterns := make([][]string, 0, len(raw))
+	for _, phrase := range raw {
+		tokens := tokenizeWords(phrase)
+		if len(tokens) == 0 {
+			continue
+		}
+		words := make([]string, len(tokens))
+		for i, t := range tokens {
+			words[i] = t.word
+		}
+		patterns = append(patterns, words)
+	}
+
+	sort.SliceStable(patterns, func(i, j int) bool {
+		if len(patterns[i]) != len(patterns[j]) {
+			return len(patterns[i]) > len(patterns[j])
+		}
+		return strings.Join(patterns[i], " ") > strings.Join(patterns[j], " ")
+	})
+
+	return &WakeWordMatcher{patterns: patterns}
+}
+
+// Match checks whether transcript begins with a wake word or alias.
+// If matched, it strips the wake word and leading punctuation/whitespace and returns the remainder.
+func (m *WakeWordMatcher) Match(transcript string) (bool, string) {
+	trimmed := strings.TrimSpace(transcript)
+	if trimmed == "" || len(m.patterns) == 0 {
+		return false, trimmed
+	}
+
+	tokens := tokenizeWords(transcript)
+	for _, pattern := range m.patterns {
+		if !tokensHavePrefix(tokens, pattern) {
+			continue
+		}
+		cutPos := tokens[len(pattern)-1].end
+		remainder := trimLeadingPunctAndSpace(transcript[cutPos:])
+		return true, remainder
+	}
+
+	return false, trimmed
+}
+
+func tokensHavePrefix(tokens []tokenSpan, pattern []string) bool {
+	if len(tokens) < len(pattern) {
+		return false
+	}
+	for i, want := range pattern {
+		if tokens[i].word != want {
+			return false
+		}
+	}
+	return true
+}
+
+func tokenizeWords(input string) []tokenSpan {
+	var spans []tokenSpan
+	inWord := false
+	wordStart := 0
+
+	for idx, r := range input {
+		isWordChar := unicode.IsLetter(r) || unicode.IsDigit(r)
+		if isWordChar && !inWord {
+			inWord = true
+			wordStart = idx
+			continue
+		}
+		if !isWordChar && inWord {
+			spans = append(spans, tokenSpan{
+				word:  strings.ToLower(input[wordStart:idx]),
+				start: wordStart,
+				end:   idx,
+			})
+			inWord = false
+		}
+	}
+
+	if inWord {
+		spans = append(spans, tokenSpan{
+			word:  strings.ToLower(input[wordStart:]),
+			start: wordStart,
+			end:   len(input),
+		})
+	}
+	return spans
+}
+
+func trimLeadingPunctAndSpace(s string) string {
+	return strings.TrimSpace(strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	}))
+}
+
+// VoicePipelineConfig configures a VoicePipeline instance.
+type VoicePipelineConfig struct {
+	Audio            config.AudioConfig
+	Recorder         Recorder
+	Player           Player
+	VAD              VAD
+	Verifier         SpeakerVerifier
+	Transcriber      Transcriber
+	HangoverFrames   int
+	FollowUpDuration time.Duration
+	OnCommand        func(ctx context.Context, command string)
+	OnInterrupt      func()
+	OnStateChange    func(state constants.AgentState)
+}
+
+// VoicePipeline orchestrates VAD segmentation, speaker verification, STT, wake-word matching, and barge-in.
+type VoicePipeline struct {
+	cfg              config.AudioConfig
+	recorder         Recorder
+	player           Player
+	vad              VAD
+	verifier         SpeakerVerifier
+	transcriber      Transcriber
+	matcher          *WakeWordMatcher
+	hangoverFrames   int
+	followUpDuration time.Duration
+	onCommand        func(ctx context.Context, command string)
+	onInterrupt      func()
+	onStateChange    func(state constants.AgentState)
+
+	mu            sync.RWMutex
+	state         constants.AgentState
+	followUpUntil time.Time
+
+	inSpeech      bool
+	silenceFrames int
+	speechBuf     []byte
+}
+
+// NewVoicePipeline validates dependencies and constructs a VoicePipeline.
+func NewVoicePipeline(cfg VoicePipelineConfig) (*VoicePipeline, error) {
+	if cfg.Recorder == nil {
+		return nil, fmt.Errorf("voice pipeline requires non-nil Recorder")
+	}
+	if cfg.VAD == nil {
+		return nil, fmt.Errorf("voice pipeline requires non-nil VAD")
+	}
+	if cfg.Transcriber == nil {
+		return nil, fmt.Errorf("voice pipeline requires non-nil Transcriber")
+	}
+
+	verifier := cfg.Verifier
+	if verifier == nil {
+		verifier = NewNoopSpeakerVerifier()
+	}
+
+	hangover := cfg.HangoverFrames
+	if hangover <= 0 {
+		hangover = constants.DefaultVADHangoverFrames
+	}
+
+	followUp := resolveFollowUpDuration(cfg.FollowUpDuration, cfg.Audio.FollowUpSeconds)
+	audioCfg := normalizeAudioConfig(cfg.Audio)
+
+	return &VoicePipeline{
+		cfg:              audioCfg,
+		recorder:         cfg.Recorder,
+		player:           cfg.Player,
+		vad:              cfg.VAD,
+		verifier:         verifier,
+		transcriber:      cfg.Transcriber,
+		matcher:          NewWakeWordMatcher(audioCfg.WakeWord, audioCfg.WakeWordAliases),
+		hangoverFrames:   hangover,
+		followUpDuration: followUp,
+		onCommand:        cfg.OnCommand,
+		onInterrupt:      cfg.OnInterrupt,
+		onStateChange:    cfg.OnStateChange,
+		state:            constants.StateIdle,
+	}, nil
+}
+
+func resolveFollowUpDuration(explicit time.Duration, seconds int) time.Duration {
+	if explicit > 0 {
+		return explicit
+	}
+	if seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return time.Duration(constants.DefaultFollowUpSeconds) * time.Second
+}
+
+func normalizeAudioConfig(cfg config.AudioConfig) config.AudioConfig {
+	if cfg.BargeInMode == "" {
+		cfg.BargeInMode = constants.BargeInSTTKeyword
+	}
+	if cfg.STTModel == "" {
+		cfg.STTModel = constants.DefaultSTTModel
+	}
+	if cfg.WakeWord == "" {
+		cfg.WakeWord = constants.DefaultWakeWord
+	}
+	return cfg
+}
+
+// State returns the pipeline's current agent state.
+func (p *VoicePipeline) State() constants.AgentState {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.state
+}
+
+// SetState updates the pipeline state and notifies OnStateChange if it changed.
+func (p *VoicePipeline) SetState(next constants.AgentState) {
+	p.mu.Lock()
+	changed := p.state != next
+	p.state = next
+	cb := p.onStateChange
+	p.mu.Unlock()
+
+	if changed && cb != nil {
+		cb(next)
+	}
+}
+
+// OpenFollowUpWindow enters StateListening and accepts follow-up utterances without repeating the wake word.
+func (p *VoicePipeline) OpenFollowUpWindow() {
+	p.mu.Lock()
+	p.followUpUntil = time.Now().Add(p.followUpDuration)
+	p.mu.Unlock()
+	p.SetState(constants.StateListening)
+}
+
+func (p *VoicePipeline) isFollowUpActive() bool {
+	p.mu.Lock()
+	active := !p.followUpUntil.IsZero() && time.Now().Before(p.followUpUntil)
+	expired := !p.followUpUntil.IsZero() && !active && p.state == constants.StateListening
+	if expired {
+		p.followUpUntil = time.Time{}
+		p.state = constants.StateIdle
+	}
+	cb := p.onStateChange
+	p.mu.Unlock()
+
+	if expired && cb != nil {
+		cb(constants.StateIdle)
+	}
+	return active
+}
+
+func (p *VoicePipeline) clearFollowUpWindow() {
+	p.mu.Lock()
+	p.followUpUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+// Run captures audio frames and processes speech segments until ctx is canceled or the stream closes.
+func (p *VoicePipeline) Run(ctx context.Context) error {
+	frames, err := p.recorder.Stream(ctx)
+	if err != nil {
+		return fmt.Errorf("start recorder stream: %w", err)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case frame, ok := <-frames:
+			if !ok {
+				p.flushRemaining(ctx)
+				return ctx.Err()
+			}
+			p.handleFrame(ctx, frame)
+		}
+	}
+}
+
+func (p *VoicePipeline) flushRemaining(ctx context.Context) {
+	if !p.inSpeech || len(p.speechBuf) == 0 || ctx.Err() != nil {
+		return
+	}
+	fromSpeaking := p.State() == constants.StateSpeaking
+	pcm := p.flushSpeechBuffer()
+	p.processSegment(ctx, pcm, fromSpeaking)
+}
+
+func (p *VoicePipeline) handleFrame(ctx context.Context, frame []byte) {
+	isSpeech := p.vad.IsSpeech(frame)
+	if p.State() == constants.StateSpeaking {
+		p.handleSpeakingFrame(ctx, frame, isSpeech)
+		return
+	}
+
+	if isSpeech {
+		p.inSpeech = true
+		p.silenceFrames = 0
+		p.speechBuf = append(p.speechBuf, frame...)
+		return
+	}
+
+	if !p.inSpeech {
+		return
+	}
+
+	p.speechBuf = append(p.speechBuf, frame...)
+	p.silenceFrames++
+	if p.silenceFrames < p.hangoverFrames {
+		return
+	}
+
+	pcm := p.flushSpeechBuffer()
+	p.processSegment(ctx, pcm, false)
+}
+
+func (p *VoicePipeline) handleSpeakingFrame(ctx context.Context, frame []byte, isSpeech bool) {
+	if p.cfg.BargeInMode == constants.BargeInHotkeyOnly {
+		return
+	}
+
+	if p.cfg.BargeInMode == constants.BargeInVADImmediate {
+		if !isSpeech {
+			return
+		}
+		p.triggerInterrupt()
+		p.inSpeech = true
+		p.silenceFrames = 0
+		p.speechBuf = append(p.speechBuf, frame...)
+		return
+	}
+
+	if isSpeech {
+		p.inSpeech = true
+		p.silenceFrames = 0
+		p.speechBuf = append(p.speechBuf, frame...)
+		return
+	}
+
+	if !p.inSpeech {
+		return
+	}
+
+	p.speechBuf = append(p.speechBuf, frame...)
+	p.silenceFrames++
+	if p.silenceFrames < p.hangoverFrames {
+		return
+	}
+
+	pcm := p.flushSpeechBuffer()
+	p.processSegment(ctx, pcm, true)
+}
+
+func (p *VoicePipeline) flushSpeechBuffer() []byte {
+	pcm := p.speechBuf
+	p.speechBuf = nil
+	p.inSpeech = false
+	p.silenceFrames = 0
+	return pcm
+}
+
+func (p *VoicePipeline) triggerInterrupt() {
+	p.SetState(constants.StateListening)
+	if p.onInterrupt != nil {
+		p.onInterrupt()
+	}
+}
+
+func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpeaking bool) {
+	if len(pcm) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	verified, err := p.verifier.Verify(ctx, pcm)
+	if err != nil || !verified {
+		return
+	}
+
+	wav := EncodePCMToWAV(pcm, constants.AudioSampleRate, constants.AudioChannels, constants.AudioBitsPerSample)
+	transcript, err := p.transcriber.Transcribe(ctx, wav, p.cfg.STTModel)
+	if err != nil {
+		return
+	}
+
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		return
+	}
+
+	if fromSpeaking {
+		p.triggerInterrupt()
+	}
+
+	p.handleTranscript(ctx, transcript, fromSpeaking)
+}
+
+func (p *VoicePipeline) handleTranscript(ctx context.Context, transcript string, fromBargeIn bool) {
+	matched, remainder := p.matcher.Match(transcript)
+	if matched {
+		p.handleWakeMatched(ctx, remainder)
+		return
+	}
+
+	if !fromBargeIn && !p.isFollowUpActive() {
+		return
+	}
+
+	p.clearFollowUpWindow()
+	if p.onCommand != nil {
+		p.onCommand(ctx, transcript)
+	}
+}
+
+func (p *VoicePipeline) handleWakeMatched(ctx context.Context, remainder string) {
+	if remainder == "" {
+		p.playListeningEarcon(ctx)
+		p.OpenFollowUpWindow()
+		return
+	}
+
+	p.clearFollowUpWindow()
+	if p.onCommand != nil {
+		p.onCommand(ctx, remainder)
+	}
+}
+
+func (p *VoicePipeline) playListeningEarcon(ctx context.Context) {
+	if p.player == nil {
+		return
+	}
+	chime, err := SynthesizeChimeWAV(constants.EarconListening)
+	if err != nil {
+		return
+	}
+	_ = p.player.Play(ctx, chime)
+}
