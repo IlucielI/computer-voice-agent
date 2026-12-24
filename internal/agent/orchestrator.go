@@ -16,6 +16,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 	"github.com/IlucielI/computer-voice-agent/internal/input"
 	"github.com/IlucielI/computer-voice-agent/internal/llm"
+	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/screen"
@@ -26,18 +27,27 @@ import (
 
 // Action represents a structured decision returned by the planner LLM.
 type Action struct {
-	Thought  string               `json:"thought"`
-	Status   string               `json:"status,omitempty"`
-	Action   constants.ActionType `json:"action"`
-	X        int                  `json:"x,omitempty"`
-	Y        int                  `json:"y,omitempty"`
-	DX       int                  `json:"dx,omitempty"`
-	DY       int                  `json:"dy,omitempty"`
-	Text     string               `json:"text,omitempty"`
-	Command  string               `json:"command,omitempty"`
-	URL      string               `json:"url,omitempty"`
-	Selector string               `json:"selector,omitempty"`
-	Keys     []string             `json:"keys,omitempty"`
+	Thought   string               `json:"thought"`
+	Status    string               `json:"status,omitempty"`
+	Action    constants.ActionType `json:"action"`
+	X         int                  `json:"x,omitempty"`
+	Y         int                  `json:"y,omitempty"`
+	DX        int                  `json:"dx,omitempty"`
+	DY        int                  `json:"dy,omitempty"`
+	Text      string               `json:"text,omitempty"`
+	Command   string               `json:"command,omitempty"`
+	URL       string               `json:"url,omitempty"`
+	Selector  string               `json:"selector,omitempty"`
+	Keys      []string             `json:"keys,omitempty"`
+	Server    string               `json:"server,omitempty"`
+	Tool      string               `json:"tool,omitempty"`
+	Arguments string               `json:"arguments,omitempty"`
+}
+
+// ExternalToolCaller invokes tools exposed by connected external MCP servers.
+type ExternalToolCaller interface {
+	ListTools(ctx context.Context) []mcpclient.ToolDef
+	CallTool(ctx context.Context, serverName, toolName, argsJSON string) (string, error)
 }
 
 // Deps bundles the modular interfaces required by Orchestrator.
@@ -51,6 +61,7 @@ type Deps struct {
 	Browser       browser.Driver
 	Shell         shell.Executor
 	Memory        memory.Store
+	MCPManager    ExternalToolCaller
 	HUD           ui.HUD
 	SafetyPolicy  safety.Evaluator
 	ConfirmFunc   func(ctx context.Context, reason string) (bool, error)
@@ -317,12 +328,33 @@ func (o *Orchestrator) renderPrompt(ctx context.Context, step, maxSteps int, rec
 		StepNumber:   step,
 		MaxSteps:     maxSteps,
 		Memories:     recalledMemories,
+		MCPTools:     o.externalMCPTools(ctx),
 		History:      history,
 	})
 	if err != nil {
 		return "", fmt.Errorf("render system prompt: %w", err)
 	}
 	return sysPrompt, nil
+}
+
+func (o *Orchestrator) externalMCPTools(ctx context.Context) []string {
+	if o.deps.MCPManager == nil {
+		return nil
+	}
+	tools := o.deps.MCPManager.ListTools(ctx)
+	if len(tools) == 0 {
+		return nil
+	}
+	formatted := make([]string, 0, len(tools))
+	for _, t := range tools {
+		desc := strings.TrimSpace(t.Description)
+		if desc == "" {
+			formatted = append(formatted, fmt.Sprintf("%s/%s", t.Server, t.Name))
+			continue
+		}
+		formatted = append(formatted, fmt.Sprintf("%s/%s: %s", t.Server, t.Name, desc))
+	}
+	return formatted
 }
 
 func (o *Orchestrator) recallMemories(ctx context.Context, instruction string) []string {
@@ -495,6 +527,15 @@ func (o *Orchestrator) dispatch(ctx context.Context, act Action) (string, []byte
 			return "", nil, err
 		}
 		return "captured screen screenshot", img, nil
+	case constants.ActionMCPTool:
+		if o.deps.MCPManager == nil {
+			return "", nil, fmt.Errorf("mcp manager not configured")
+		}
+		out, err := o.deps.MCPManager.CallTool(ctx, act.Server, act.Tool, act.Arguments)
+		if err != nil {
+			return "", nil, err
+		}
+		return shell.MaskSecrets(strings.TrimSpace(out)), nil, nil
 	case constants.ActionWait:
 		return o.waitStep(ctx)
 	default:

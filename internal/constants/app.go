@@ -128,6 +128,7 @@ const (
 	ActionBrowserClick  ActionType = "browser_click"
 	ActionBrowserType   ActionType = "browser_type"
 	ActionObserveScreen ActionType = "observe_screen"
+	ActionMCPTool       ActionType = "mcp_tool"
 	ActionWait          ActionType = "wait"
 	ActionRespond       ActionType = "respond"
 	ActionDone          ActionType = "done"

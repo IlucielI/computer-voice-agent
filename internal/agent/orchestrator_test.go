@@ -12,6 +12,7 @@ import (
 	"github.com/IlucielI/computer-voice-agent/internal/agent"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
+	"github.com/IlucielI/computer-voice-agent/internal/mcpclient"
 	"github.com/IlucielI/computer-voice-agent/internal/memory"
 	"github.com/IlucielI/computer-voice-agent/internal/safety"
 	"github.com/IlucielI/computer-voice-agent/internal/shell"
@@ -462,4 +463,63 @@ func TestOrchestrator_VectorMemoryRecallAndAsyncSave(t *testing.T) {
 		t.Fatal("timed out waiting for async SaveEpisodic")
 	}
 	orch.Wait()
+}
+
+type stubMCPCaller struct {
+	tools      []mcpclient.ToolDef
+	lastServer string
+	lastTool   string
+	lastArgs   string
+	result     string
+	err        error
+}
+
+func (s *stubMCPCaller) ListTools(_ context.Context) []mcpclient.ToolDef {
+	return s.tools
+}
+
+func (s *stubMCPCaller) CallTool(_ context.Context, serverName, toolName, argsJSON string) (string, error) {
+	s.lastServer = serverName
+	s.lastTool = toolName
+	s.lastArgs = argsJSON
+	return s.result, s.err
+}
+
+func TestOrchestrator_ExternalMCPToolInvocation(t *testing.T) {
+	llmClient := &scriptedLLM{
+		replies: []string{
+			`{"thought":"use github mcp tool","status":"Checking issues","action":"mcp_tool","server":"github","tool":"list_issues","arguments":"{\"repo\":\"cva\"}"}`,
+			`{"thought":"report issues","status":"Done","action":"respond","text":"There is 1 open issue."}`,
+		},
+	}
+	mcpCaller := &stubMCPCaller{
+		tools: []mcpclient.ToolDef{
+			{Server: "github", Name: "list_issues", Description: "List open GitHub issues"},
+		},
+		result: "issue #42: add mcp support",
+	}
+
+	orch := agent.NewOrchestrator(agent.Deps{
+		Config:     config.Default(),
+		LLM:        llmClient,
+		Player:     &blockingPlayer{},
+		MCPManager: mcpCaller,
+	})
+
+	if err := orch.ExecuteInstruction(context.Background(), "check open issues"); err != nil {
+		t.Fatalf("ExecuteInstruction: %v", err)
+	}
+
+	if mcpCaller.lastServer != "github" || mcpCaller.lastTool != "list_issues" {
+		t.Fatalf("unexpected mcp call: server=%q tool=%q", mcpCaller.lastServer, mcpCaller.lastTool)
+	}
+	if len(llmClient.calls) != 2 {
+		t.Fatalf("expected 2 Plan calls, got %d", len(llmClient.calls))
+	}
+	if !strings.Contains(llmClient.calls[0].sysPrompt, "github/list_issues: List open GitHub issues") {
+		t.Errorf("expected MCP tool in system prompt, got:\n%s", llmClient.calls[0].sysPrompt)
+	}
+	if !strings.Contains(llmClient.calls[1].sysPrompt, "issue #42: add mcp support") {
+		t.Errorf("expected MCP tool observation in step 2 prompt, got:\n%s", llmClient.calls[1].sysPrompt)
+	}
 }

@@ -33,6 +33,14 @@ You are the planner for a cross-platform, lightweight voice and computer-use age
 - {{ . }}
 {{- end }}
 {{- end }}
+{{- if .MCPTools }}
+
+## External MCP Tools
+Use action `mcp_tool` with `server`, `tool`, and JSON-encoded `arguments` when an external MCP tool fits best:
+{{- range .MCPTools }}
+- {{ . }}
+{{- end }}
+{{- end }}
 {{- if .History }}
 
 ## Recent Step History
