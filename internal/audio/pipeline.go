@@ -274,6 +274,7 @@ func (p *VoicePipeline) OpenFollowUpWindow() {
 	p.followUpUntil = time.Now().Add(p.followUpDuration)
 	p.mu.Unlock()
 	p.SetState(constants.StateListening)
+	p.debugLog("follow_up_window_opened", "duration_ms", p.followUpDuration.Milliseconds())
 }
 
 func (p *VoicePipeline) isFollowUpActive() bool {
@@ -410,6 +411,7 @@ func (p *VoicePipeline) flushSpeechBuffer() []byte {
 }
 
 func (p *VoicePipeline) triggerInterrupt() {
+	p.debugLog("barge_in_triggered", "barge_in_mode", string(p.cfg.BargeInMode))
 	p.SetState(constants.StateListening)
 	if p.onInterrupt != nil {
 		p.onInterrupt()
@@ -426,7 +428,9 @@ func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpea
 	if len(pcm) == 0 || ctx.Err() != nil {
 		return
 	}
-	p.debugLog("vad speech segment", "pcm_bytes", len(pcm), "from_speaking", fromSpeaking)
+	bytesPerSec := int64(constants.AudioSampleRate * constants.AudioChannels * (constants.AudioBitsPerSample / 8))
+	audioMs := int64(len(pcm)) * 1000 / bytesPerSec
+	p.debugLog("vad speech segment", "pcm_bytes", len(pcm), "audio_ms", audioMs, "from_speaking", fromSpeaking)
 
 	verified, err := p.verifier.Verify(ctx, pcm)
 	if err != nil || !verified {
@@ -435,14 +439,16 @@ func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpea
 	}
 
 	wav := EncodePCMToWAV(pcm, constants.AudioSampleRate, constants.AudioChannels, constants.AudioBitsPerSample)
+	sttStart := time.Now()
 	transcript, err := p.transcriber.Transcribe(ctx, wav, p.cfg.STTModel)
+	sttMs := time.Since(sttStart).Milliseconds()
 	if err != nil {
-		p.debugLog("stt error", "err", err)
+		p.debugLog("stt error", "stt_ms", sttMs, "err", err)
 		return
 	}
 
 	transcript = strings.TrimSpace(transcript)
-	p.debugLog("stt transcript", "text", transcript)
+	p.debugLog("stt transcript", "stt_ms", sttMs, "text", transcript)
 	if transcript == "" {
 		return
 	}

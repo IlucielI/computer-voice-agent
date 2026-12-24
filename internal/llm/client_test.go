@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -421,5 +422,76 @@ func TestOpenAIClient_RetryHonorsContextCancelDuringBackoff(t *testing.T) {
 	_, err := client.Speak(ctx, "hi", "tts-1", "alloy")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded during backoff, got %v", err)
+	}
+}
+
+func TestOpenAIClient_WithLogger_FallbackRetryAndDurations(t *testing.T) {
+	var planCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case constants.EndpointChatCompletions:
+			n := planCalls.Add(1)
+			if n <= 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"done\",\"status\":\"ok\"}"}}]}`))
+		case constants.EndpointAudioTranscriptions:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"hello"}`))
+		case constants.EndpointAudioSpeech:
+			_, _ = w.Write([]byte("RIFF-audio"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var logs []string
+	client := llm.NewOpenAIClient(
+		srv.URL,
+		"test-key",
+		"primary-model",
+		llm.WithFallbackModels("fallback-model"),
+		llm.WithRetry(2, 5*time.Millisecond),
+		llm.WithLogger(func(level, msg string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			var b strings.Builder
+			b.WriteString(level + ":" + msg)
+			for i := 0; i+1 < len(args); i += 2 {
+				b.WriteString(" ")
+				b.WriteString(args[i].(string))
+			}
+			logs = append(logs, b.String())
+		}),
+	)
+
+	if _, err := client.Plan(context.Background(), "sys", "usr", nil); err != nil {
+		t.Fatalf("Plan failed: %v", err)
+	}
+	if _, err := client.Transcribe(context.Background(), []byte("wav"), "whisper-1"); err != nil {
+		t.Fatalf("Transcribe failed: %v", err)
+	}
+	if _, err := client.Speak(context.Background(), "hi", "tts-1", "alloy"); err != nil {
+		t.Fatalf("Speak failed: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+
+	for _, want := range []string{
+		"debug:llm attempt model",
+		"warn:llm fallback from_model to_model err",
+		"warn:llm retry attempt delay_ms err",
+		"info:llm transcribe model stt_ms text_len",
+		"info:llm speak model tts_ms audio_bytes",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected log %q in:\n%s", want, joined)
+		}
 	}
 }

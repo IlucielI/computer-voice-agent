@@ -152,9 +152,10 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 			return err
 		}
 
+		hasScreenshot := len(pendingScreenshot) > 0
 		timer.Start(constants.StagePlan)
 		raw, err := o.deps.LLM.Plan(ctx, sysPrompt, instruction, pendingScreenshot)
-		timer.Stop(constants.StagePlan)
+		planMs := timer.Stop(constants.StagePlan)
 		if pendingScreenshot != nil {
 			lastScreenshot = pendingScreenshot
 			pendingScreenshot = nil
@@ -163,12 +164,14 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			o.logError("react plan error", "step", step, "err", err)
 			o.speakError(ctx, err)
 			return fmt.Errorf("plan action: %w", err)
 		}
 
 		var act Action
 		if err := decodeActionJSON(raw, &act); err != nil {
+			o.logWarn("react decode error", "step", step, "err", err)
 			if step == maxSteps {
 				o.speakError(ctx, err)
 				return fmt.Errorf("decode action: %w", err)
@@ -185,6 +188,14 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 		if statusMsg == "" {
 			statusMsg = string(act.Action)
 		}
+		o.logInfo("react step plan",
+			"step", step,
+			"max_steps", maxSteps,
+			"has_screenshot", hasScreenshot,
+			"plan_ms", planMs,
+			"action", string(act.Action),
+			"status", statusMsg,
+		)
 		o.setHUD(constants.StateActing, statusMsg)
 
 		if act.Action == constants.ActionRespond || act.Action == constants.ActionDone {
@@ -202,7 +213,14 @@ func (o *Orchestrator) ExecuteInstruction(parent context.Context, instruction st
 
 		timer.Start(constants.StageAct)
 		obs, nextScreenshot, err := o.dispatch(ctx, act)
-		timer.Stop(constants.StageAct)
+		actMs := timer.Stop(constants.StageAct)
+		o.logInfo("react step act",
+			"step", step,
+			"action", string(act.Action),
+			"act_ms", actMs,
+			"obs_len", len(obs),
+			"err", err,
+		)
 		if nextScreenshot != nil {
 			pendingScreenshot = nextScreenshot
 		}
@@ -702,7 +720,8 @@ func (o *Orchestrator) speak(ctx context.Context, text string) error {
 	if o.deps.Player == nil || o.deps.LLM == nil || text == "" {
 		return nil
 	}
-	return audio.SpeakStreamed(
+	start := time.Now()
+	err := audio.SpeakStreamed(
 		ctx,
 		text,
 		func(synthCtx context.Context, sentence string) ([]byte, error) {
@@ -710,6 +729,31 @@ func (o *Orchestrator) speak(ctx context.Context, text string) error {
 		},
 		o.deps.Player.Play,
 	)
+	ttsMs := time.Since(start).Milliseconds()
+	if err != nil {
+		o.logWarn("react speak", "text_len", len(text), "tts_ms", ttsMs, "err", err)
+		return err
+	}
+	o.logInfo("react speak", "text_len", len(text), "tts_ms", ttsMs, "err", nil)
+	return nil
+}
+
+func (o *Orchestrator) logInfo(msg string, args ...any) {
+	if o.deps.Logger != nil {
+		o.deps.Logger.Info(msg, args...)
+	}
+}
+
+func (o *Orchestrator) logWarn(msg string, args ...any) {
+	if o.deps.Logger != nil {
+		o.deps.Logger.Warn(msg, args...)
+	}
+}
+
+func (o *Orchestrator) logError(msg string, args ...any) {
+	if o.deps.Logger != nil {
+		o.deps.Logger.Error(msg, args...)
+	}
 }
 
 func (o *Orchestrator) setHUD(state constants.AgentState, msg string) {

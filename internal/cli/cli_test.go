@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
@@ -148,5 +151,96 @@ func TestRunDoctor_LLMFailureAndWarnings(t *testing.T) {
 	}
 	if !strings.Contains(formatted, "[WARN] x11:") {
 		t.Fatalf("expected x11 warning in report:\n%s", formatted)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestTailLogs_TailLines(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "agent.log")
+	content := "line-1\nline-2\nline-3\nline-4\nline-5\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write log file: %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := TailLogs(context.Background(), logPath, 2, false, &out); err != nil {
+		t.Fatalf("TailLogs failed: %v", err)
+	}
+	if got := out.String(); got != "line-4\nline-5\n" {
+		t.Fatalf("unexpected tail output: %q", got)
+	}
+}
+
+func TestTailLogs_Follow(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "agent.log")
+	if err := os.WriteFile(logPath, []byte("initial-1\n"), 0o600); err != nil {
+		t.Fatalf("write initial log: %v", err)
+	}
+
+	out := &syncBuffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- TailLogs(ctx, logPath, 10, true, out)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), "initial-1") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open log for append: %v", err)
+	}
+	if _, err := f.WriteString("streamed-2\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("append log line: %v", err)
+	}
+	_ = f.Close()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), "streamed-2") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("TailLogs follow returned error: %v", err)
+	}
+	if !strings.Contains(out.String(), "initial-1\nstreamed-2\n") {
+		t.Fatalf("unexpected followed output: %q", out.String())
+	}
+}
+
+func TestTailLogs_MissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.log")
+	var out bytes.Buffer
+	if err := TailLogs(context.Background(), missing, 10, false, &out); err == nil {
+		t.Fatal("expected error for missing log file")
 	}
 }

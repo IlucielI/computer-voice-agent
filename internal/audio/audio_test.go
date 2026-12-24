@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -570,5 +571,60 @@ func TestDrainFixedFrames(t *testing.T) {
 	frames, pending = drainFixedFrames(pending, 640)
 	if len(frames) != 2 || len(pending) != 128 {
 		t.Fatalf("unexpected second drain: frames=%d rem=%d", len(frames), len(pending))
+	}
+}
+
+func TestVoicePipeline_DebugLogs(t *testing.T) {
+	rec := &mockRecorder{frames: make(chan []byte, 16)}
+	stt := &mockTranscriber{results: []string{"hey agent"}}
+
+	var mu sync.Mutex
+	var logs []string
+	pipeline, err := NewVoicePipeline(VoicePipelineConfig{
+		Audio:            config.AudioConfig{WakeWord: "hey agent", BargeInMode: constants.BargeInSTTKeyword},
+		Recorder:         rec,
+		VAD:              &mockVAD{},
+		Transcriber:      stt,
+		HangoverFrames:   2,
+		FollowUpDuration: 200 * time.Millisecond,
+		OnDebugLog: func(msg string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			var b strings.Builder
+			b.WriteString(msg)
+			for i := 0; i+1 < len(args); i += 2 {
+				b.WriteString(" ")
+				b.WriteString(args[i].(string))
+			}
+			logs = append(logs, b.String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewVoicePipeline failed: %v", err)
+	}
+
+	pipeline.SetState(constants.StateSpeaking)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- pipeline.Run(ctx) }()
+
+	speechAndSilenceSegment(rec.frames, 2)
+	close(rec.frames)
+	<-done
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+
+	for _, want := range []string{
+		"vad speech segment pcm_bytes audio_ms from_speaking",
+		"stt transcript stt_ms text",
+		"barge_in_triggered barge_in_mode",
+		"follow_up_window_opened duration_ms",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected debug log %q in:\n%s", want, joined)
+		}
 	}
 }
