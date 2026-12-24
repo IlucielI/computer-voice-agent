@@ -199,6 +199,11 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		OnCommand:     r.dispatchCommand,
 		OnInterrupt:   r.handleInterrupt,
 		OnStateChange: r.onPipelineStateChange,
+		OnDebugLog: func(msg string, args ...any) {
+			if logger != nil {
+				logger.Info(msg, args...)
+			}
+		},
 	})
 	if err != nil {
 		_ = r.Close()

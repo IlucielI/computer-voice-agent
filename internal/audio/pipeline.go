@@ -139,6 +139,7 @@ type VoicePipelineConfig struct {
 	OnCommand        func(ctx context.Context, command string)
 	OnInterrupt      func()
 	OnStateChange    func(state constants.AgentState)
+	OnDebugLog       func(msg string, args ...any)
 }
 
 // VoicePipeline orchestrates VAD segmentation, speaker verification, STT, wake-word matching, and barge-in.
@@ -155,6 +156,7 @@ type VoicePipeline struct {
 	onCommand        func(ctx context.Context, command string)
 	onInterrupt      func()
 	onStateChange    func(state constants.AgentState)
+	onDebugLog       func(msg string, args ...any)
 
 	mu            sync.RWMutex
 	state         constants.AgentState
@@ -204,6 +206,7 @@ func NewVoicePipeline(cfg VoicePipelineConfig) (*VoicePipeline, error) {
 		onCommand:        cfg.OnCommand,
 		onInterrupt:      cfg.OnInterrupt,
 		onStateChange:    cfg.OnStateChange,
+		onDebugLog:       cfg.OnDebugLog,
 		state:            constants.StateIdle,
 	}, nil
 }
@@ -413,23 +416,33 @@ func (p *VoicePipeline) triggerInterrupt() {
 	}
 }
 
+func (p *VoicePipeline) debugLog(msg string, args ...any) {
+	if p.onDebugLog != nil {
+		p.onDebugLog(msg, args...)
+	}
+}
+
 func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpeaking bool) {
 	if len(pcm) == 0 || ctx.Err() != nil {
 		return
 	}
+	p.debugLog("vad speech segment", "pcm_bytes", len(pcm), "from_speaking", fromSpeaking)
 
 	verified, err := p.verifier.Verify(ctx, pcm)
 	if err != nil || !verified {
+		p.debugLog("speaker verification rejected", "err", err)
 		return
 	}
 
 	wav := EncodePCMToWAV(pcm, constants.AudioSampleRate, constants.AudioChannels, constants.AudioBitsPerSample)
 	transcript, err := p.transcriber.Transcribe(ctx, wav, p.cfg.STTModel)
 	if err != nil {
+		p.debugLog("stt error", "err", err)
 		return
 	}
 
 	transcript = strings.TrimSpace(transcript)
+	p.debugLog("stt transcript", "text", transcript)
 	if transcript == "" {
 		return
 	}
@@ -444,11 +457,13 @@ func (p *VoicePipeline) processSegment(ctx context.Context, pcm []byte, fromSpea
 func (p *VoicePipeline) handleTranscript(ctx context.Context, transcript string, fromBargeIn bool) {
 	matched, remainder := p.matcher.Match(transcript)
 	if matched {
+		p.debugLog("wake word matched", "remainder", remainder)
 		p.handleWakeMatched(ctx, remainder)
 		return
 	}
 
 	if !fromBargeIn && !p.isFollowUpActive() {
+		p.debugLog("wake word not matched", "text", transcript)
 		return
 	}
 
