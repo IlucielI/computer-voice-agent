@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,10 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/IlucielI/computer-voice-agent/internal/app"
+	"github.com/IlucielI/computer-voice-agent/internal/audio"
 	"github.com/IlucielI/computer-voice-agent/internal/cli"
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
@@ -76,8 +79,10 @@ func runSubcommand(cmd string, args []string) int {
 		return runSkill(args)
 	case "mcp":
 		return runMCP(args)
+	case "voice":
+		return runVoice(args)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, skill, mcp)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (available: init, doctor, memory, skill, mcp, voice)\n", cmd)
 		return 1
 	}
 }
@@ -217,4 +222,154 @@ func runMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func runVoice(args []string) int {
+	if len(args) == 0 {
+		printVoiceUsage()
+		return 1
+	}
+	switch args[0] {
+	case "enroll":
+		return runVoiceEnroll(args[1:])
+	case "list":
+		return runVoiceList(args[1:])
+	case "remove":
+		return runVoiceRemove(args[1:])
+	default:
+		printVoiceUsage()
+		return 1
+	}
+}
+
+func printVoiceUsage() {
+	fmt.Fprintf(os.Stderr, "usage: %s voice <enroll|list|remove> [flags] [name]\n", constants.AppName)
+}
+
+func runVoiceEnroll(args []string) int {
+	fs := flag.NewFlagSet("voice enroll", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config file")
+	sampleCount := fs.Int("samples", 3, "number of voice samples to record")
+	durationSec := fs.Int("duration", 3, "seconds per sample")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	if fs.NArg() != 1 || *sampleCount <= 0 || *durationSec <= 0 {
+		fmt.Fprintf(os.Stderr, "usage: %s voice enroll [--config <path>] [--samples 3] [--duration 3] <name>\n", constants.AppName)
+		return 1
+	}
+
+	name := fs.Arg(0)
+	store, err := openVoiceprintStore(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "voice store error: %v\n", err)
+		return 1
+	}
+
+	recorder := audio.NewMalgoRecorder()
+	samples := make([][]byte, 0, *sampleCount)
+	for i := 1; i <= *sampleCount; i++ {
+		fmt.Printf("Recording sample %d/%d for %q (%ds)... Speak now.\n", i, *sampleCount, name, *durationSec)
+		pcm, recErr := recordVoiceSample(recorder, time.Duration(*durationSec)*time.Second)
+		if recErr != nil {
+			fmt.Fprintf(os.Stderr, "record sample %d error: %v\n", i, recErr)
+			return 1
+		}
+		samples = append(samples, pcm)
+	}
+
+	if err := store.Enroll(name, samples); err != nil {
+		fmt.Fprintf(os.Stderr, "voice enroll error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Enrolled voiceprint %q (%d samples).\n", name, len(samples))
+	return 0
+}
+
+func runVoiceList(args []string) int {
+	fs := flag.NewFlagSet("voice list", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config file")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	store, err := openVoiceprintStore(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "voice store error: %v\n", err)
+		return 1
+	}
+
+	items, err := store.List()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "voice list error: %v\n", err)
+		return 1
+	}
+	if len(items) == 0 {
+		fmt.Println("No enrolled voiceprints.")
+		return 0
+	}
+	for _, vp := range items {
+		fmt.Printf("%s\t(samples=%d, updated=%s)\n", vp.Name, vp.Samples, vp.UpdatedAt.Format(time.RFC3339))
+	}
+	return 0
+}
+
+func runVoiceRemove(args []string) int {
+	fs := flag.NewFlagSet("voice remove", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config file")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(os.Stderr, "usage: %s voice remove [--config <path>] <name>\n", constants.AppName)
+		return 1
+	}
+
+	store, err := openVoiceprintStore(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "voice store error: %v\n", err)
+		return 1
+	}
+
+	name := fs.Arg(0)
+	if err := store.Remove(name); err != nil {
+		fmt.Fprintf(os.Stderr, "voice remove error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Removed voiceprint %q.\n", name)
+	return 0
+}
+
+func openVoiceprintStore(cfgPath string) (*audio.VoiceprintStore, error) {
+	resolved := cfgPath
+	if resolved == "" {
+		var err error
+		resolved, err = config.DefaultPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	cfg, err := config.Load(resolved)
+	if err != nil {
+		return nil, err
+	}
+	return audio.NewVoiceprintStore(cfg.Audio.SpeakerVerification.VoiceprintsPath)
+}
+
+func recordVoiceSample(recorder audio.Recorder, duration time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), duration)
+	defer cancel()
+
+	ch, err := recorder.Stream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for frame := range ch {
+		buf.Write(frame)
+	}
+	if buf.Len() == 0 {
+		return nil, errors.New("no audio frames captured")
+	}
+	return buf.Bytes(), nil
 }

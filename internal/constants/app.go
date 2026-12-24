@@ -115,6 +115,16 @@ const (
 	StateSpeaking  AgentState = "speaking"
 )
 
+// BackgroundTaskStatus represents the lifecycle state of a non-blocking background task.
+type BackgroundTaskStatus string
+
+const (
+	BackgroundStatusRunning   BackgroundTaskStatus = "running"
+	BackgroundStatusCompleted BackgroundTaskStatus = "completed"
+	BackgroundStatusFailed    BackgroundTaskStatus = "failed"
+	BackgroundStatusCanceled  BackgroundTaskStatus = "canceled"
+)
+
 // ActionType defines supported desktop, browser, and shell action types.
 type ActionType string
 
@@ -144,6 +154,8 @@ const (
 	DefaultVADMode           = 2
 	DefaultVADHangoverFrames = 15
 	DefaultTTSCacheDir       = "tts"
+	DefaultSpeakerThreshold  = 0.60
+	DefaultVoiceprintsFile   = "voiceprints.json"
 )
 
 // EarconKind identifies synthesized local feedback chimes.

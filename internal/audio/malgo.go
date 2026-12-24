@@ -30,6 +30,10 @@ func NewMalgoRecorder() *MalgoRecorder {
 
 // Stream opens the default microphone device and streams PCM frames until ctx is canceled.
 func (r *MalgoRecorder) Stream(ctx context.Context) (<-chan []byte, error) {
+	return streamMalgoDevice(ctx, malgo.Capture, r.sampleRate, r.channels, r.frameMs)
+}
+
+func streamMalgoDevice(ctx context.Context, deviceType malgo.DeviceType, sampleRate, channels, frameMs uint32) (<-chan []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -39,11 +43,11 @@ func (r *MalgoRecorder) Stream(ctx context.Context) (<-chan []byte, error) {
 		return nil, fmt.Errorf("init malgo capture context: %w", err)
 	}
 
-	cfg := malgo.DefaultDeviceConfig(malgo.Capture)
+	cfg := malgo.DefaultDeviceConfig(deviceType)
 	cfg.Capture.Format = malgo.FormatS16
-	cfg.Capture.Channels = r.channels
-	cfg.SampleRate = r.sampleRate
-	cfg.PeriodSizeInMilliseconds = r.frameMs
+	cfg.Capture.Channels = channels
+	cfg.SampleRate = sampleRate
+	cfg.PeriodSizeInMilliseconds = frameMs
 	cfg.Alsa.NoMMap = 1
 
 	out := make(chan []byte, 64)

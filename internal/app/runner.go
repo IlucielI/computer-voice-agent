@@ -152,9 +152,10 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	r.hud = platform.HUD
 	r.player = platform.Player
 
-	verifier := deps.Verifier
-	if verifier == nil {
-		verifier = audio.NewNoopSpeakerVerifier()
+	verifier, err := resolveSpeakerVerifier(deps)
+	if err != nil {
+		_ = r.Close()
+		return nil, err
 	}
 
 	pipeline, err := audio.NewVoicePipeline(audio.VoicePipelineConfig{
@@ -483,6 +484,20 @@ func resolveAckCache(dir string) (*audio.AckCache, error) {
 		dir = resolved
 	}
 	return audio.NewAckCache(dir), nil
+}
+
+func resolveSpeakerVerifier(deps Dependencies) (audio.SpeakerVerifier, error) {
+	if deps.Verifier != nil {
+		return deps.Verifier, nil
+	}
+	if !deps.Config.Audio.SpeakerVerification.Enabled {
+		return audio.NewNoopSpeakerVerifier(), nil
+	}
+	store, err := audio.NewVoiceprintStore(deps.Config.Audio.SpeakerVerification.VoiceprintsPath)
+	if err != nil {
+		return nil, fmt.Errorf("init voiceprint store: %w", err)
+	}
+	return audio.NewAcousticSpeakerVerifier(store, deps.Config.Audio.SpeakerVerification.Threshold), nil
 }
 
 func resolvePlatform(deps Dependencies, onToggleMute, onQuit func()) (*PlatformIO, error) {
