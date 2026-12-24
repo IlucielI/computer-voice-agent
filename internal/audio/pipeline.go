@@ -158,6 +158,7 @@ type VoicePipeline struct {
 
 	mu            sync.RWMutex
 	state         constants.AgentState
+	muted         bool
 	followUpUntil time.Time
 
 	inSpeech      bool
@@ -250,6 +251,20 @@ func (p *VoicePipeline) SetState(next constants.AgentState) {
 	}
 }
 
+// SetMuted enables or disables microphone frame processing.
+func (p *VoicePipeline) SetMuted(muted bool) {
+	p.mu.Lock()
+	p.muted = muted
+	p.mu.Unlock()
+}
+
+// IsMuted reports whether microphone frame processing is currently muted.
+func (p *VoicePipeline) IsMuted() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.muted
+}
+
 // OpenFollowUpWindow enters StateListening and accepts follow-up utterances without repeating the wake word.
 func (p *VoicePipeline) OpenFollowUpWindow() {
 	p.mu.Lock()
@@ -312,6 +327,13 @@ func (p *VoicePipeline) flushRemaining(ctx context.Context) {
 }
 
 func (p *VoicePipeline) handleFrame(ctx context.Context, frame []byte) {
+	if p.IsMuted() {
+		if p.inSpeech {
+			p.flushSpeechBuffer()
+		}
+		return
+	}
+
 	isSpeech := p.vad.IsSpeech(frame)
 	if p.State() == constants.StateSpeaking {
 		p.handleSpeakingFrame(ctx, frame, isSpeech)

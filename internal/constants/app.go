@@ -5,6 +5,20 @@ const (
 	AppName           = "computer-voice-agent"
 	DefaultConfigFile = "config.yaml"
 	DefaultEnvFile    = ".env"
+	DefaultLockFile   = "agent.lock"
+)
+
+// Floating HUD layout, event, and tray defaults.
+const (
+	DefaultHUDWidth        = 420
+	DefaultHUDHeight       = 64
+	DefaultHUDBottomMargin = 36
+	HUDEventState          = "hud:state"
+	HUDStatusListening     = "Listening..."
+	TrayPauseListening     = "Pause Listening"
+	TrayResumeListening    = "Resume Listening"
+	TrayOpenConfig         = "Open Config"
+	TrayQuit               = "Quit"
 )
 
 // Centralized configuration defaults.
