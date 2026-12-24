@@ -23,3 +23,9 @@ type Capturer interface {
 type AccessibilityReader interface {
 	FocusedElements(ctx context.Context) ([]Element, error)
 }
+
+// WindowContextReader reads the active window title/application and clipboard text.
+type WindowContextReader interface {
+	ActiveWindow(ctx context.Context) (string, error)
+	ClipboardText(ctx context.Context) (string, error)
+}
