@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/IlucielI/computer-voice-agent/internal/config"
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
@@ -323,5 +326,100 @@ func TestOpenAIClient_SpeakFormat(t *testing.T) {
 	}
 	if captured.ResponseFormat != constants.TTSFormatPCM {
 		t.Errorf("expected response_format %q, got %q", constants.TTSFormatPCM, captured.ResponseFormat)
+	}
+}
+
+func TestOpenAIClient_RetryOn429And5xx(t *testing.T) {
+	var planAttempts atomic.Int32
+	var transcribeAttempts atomic.Int32
+	var speakAttempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case constants.EndpointChatCompletions:
+			n := planAttempts.Add(1)
+			if n < 3 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate limit"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"done\",\"status\":\"ok\"}"}}]}`))
+		case constants.EndpointAudioTranscriptions:
+			n := transcribeAttempts.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), "wav-bytes") {
+				t.Errorf("attempt %d missing multipart wav payload", n)
+			}
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"hello world"}`))
+		case constants.EndpointAudioSpeech:
+			n := speakAttempts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte("RIFF-ok"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := llm.NewOpenAIClient(
+		srv.URL,
+		"test-key",
+		"gpt-4o-mini",
+		llm.WithRetry(3, 5*time.Millisecond),
+	)
+
+	reply, err := client.Plan(context.Background(), "sys", "usr", nil)
+	if err != nil {
+		t.Fatalf("Plan retry failed: %v", err)
+	}
+	if !strings.Contains(reply, "done") || planAttempts.Load() != 3 {
+		t.Fatalf("unexpected plan result=%q attempts=%d", reply, planAttempts.Load())
+	}
+
+	txt, err := client.Transcribe(context.Background(), []byte("wav-bytes"), "whisper-1")
+	if err != nil {
+		t.Fatalf("Transcribe retry failed: %v", err)
+	}
+	if txt != "hello world" || transcribeAttempts.Load() != 2 {
+		t.Fatalf("unexpected transcribe result=%q attempts=%d", txt, transcribeAttempts.Load())
+	}
+
+	audio, err := client.Speak(context.Background(), "hi", "tts-1", "alloy")
+	if err != nil {
+		t.Fatalf("Speak retry failed: %v", err)
+	}
+	if string(audio) != "RIFF-ok" || speakAttempts.Load() != 2 {
+		t.Fatalf("unexpected speak result=%q attempts=%d", string(audio), speakAttempts.Load())
+	}
+}
+
+func TestOpenAIClient_RetryHonorsContextCancelDuringBackoff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := llm.NewOpenAIClient(
+		srv.URL,
+		"test-key",
+		"gpt-4o-mini",
+		llm.WithRetry(3, 5*time.Second),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, err := client.Speak(ctx, "hi", "tts-1", "alloy")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded during backoff, got %v", err)
 	}
 }

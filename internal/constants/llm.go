@@ -5,6 +5,10 @@ const (
 	EndpointChatCompletions     = "/chat/completions"
 	EndpointAudioTranscriptions = "/audio/transcriptions"
 	EndpointAudioSpeech         = "/audio/speech"
+	EndpointModels              = "/models"
+
+	DefaultLLMMaxAttempts = 3
+	DefaultLLMRetryBaseMs = 200
 
 	RoleSystem               = "system"
 	RoleUser                 = "user"
