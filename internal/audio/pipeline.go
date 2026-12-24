@@ -140,42 +140,46 @@ func trimLeadingPunctAndSpace(s string) string {
 
 // VoicePipelineConfig configures a VoicePipeline instance.
 type VoicePipelineConfig struct {
-	Audio            config.AudioConfig
-	Recorder         Recorder
-	Player           Player
-	VAD              VAD
-	Verifier         SpeakerVerifier
-	Transcriber      Transcriber
-	HangoverFrames   int
-	MinSpeechRMS     float64
-	FollowUpDuration time.Duration
-	OnCommand        func(ctx context.Context, command string)
-	OnInterrupt      func()
-	OnStateChange    func(state constants.AgentState)
-	OnDebugLog       func(msg string, args ...any)
+	Audio             config.AudioConfig
+	Recorder          Recorder
+	Player            Player
+	VAD               VAD
+	Verifier          SpeakerVerifier
+	Transcriber       Transcriber
+	HangoverFrames    int
+	MinSpeechRMS      float64
+	FollowUpDuration  time.Duration
+	EchoGuardDuration time.Duration
+	OnCommand         func(ctx context.Context, command string)
+	OnInterrupt       func()
+	OnStateChange     func(state constants.AgentState)
+	OnDebugLog        func(msg string, args ...any)
 }
 
 // VoicePipeline orchestrates VAD segmentation, speaker verification, STT, wake-word matching, and barge-in.
 type VoicePipeline struct {
-	cfg              config.AudioConfig
-	recorder         Recorder
-	player           Player
-	vad              VAD
-	verifier         SpeakerVerifier
-	transcriber      Transcriber
-	matcher          *WakeWordMatcher
-	hangoverFrames   int
-	minSpeechRMS     float64
-	followUpDuration time.Duration
-	onCommand        func(ctx context.Context, command string)
-	onInterrupt      func()
-	onStateChange    func(state constants.AgentState)
-	onDebugLog       func(msg string, args ...any)
+	cfg               config.AudioConfig
+	recorder          Recorder
+	player            Player
+	vad               VAD
+	verifier          SpeakerVerifier
+	transcriber       Transcriber
+	matcher           *WakeWordMatcher
+	hangoverFrames    int
+	minSpeechRMS      float64
+	followUpDuration  time.Duration
+	echoGuardDuration time.Duration
+	onCommand         func(ctx context.Context, command string)
+	onInterrupt       func()
+	onStateChange     func(state constants.AgentState)
+	onDebugLog        func(msg string, args ...any)
 
-	mu            sync.RWMutex
-	state         constants.AgentState
-	muted         bool
-	followUpUntil time.Time
+	mu             sync.RWMutex
+	state          constants.AgentState
+	muted          bool
+	followUpUntil  time.Time
+	echoGuardUntil time.Time
+	resetPending   bool
 
 	inSpeech      bool
 	silenceFrames int
@@ -208,21 +212,22 @@ func NewVoicePipeline(cfg VoicePipelineConfig) (*VoicePipeline, error) {
 	audioCfg := normalizeAudioConfig(cfg.Audio)
 
 	return &VoicePipeline{
-		cfg:              audioCfg,
-		recorder:         cfg.Recorder,
-		player:           cfg.Player,
-		vad:              cfg.VAD,
-		verifier:         verifier,
-		transcriber:      cfg.Transcriber,
-		matcher:          NewWakeWordMatcher(audioCfg.WakeWord, audioCfg.WakeWordAliases),
-		hangoverFrames:   hangover,
-		minSpeechRMS:     cfg.MinSpeechRMS,
-		followUpDuration: followUp,
-		onCommand:        cfg.OnCommand,
-		onInterrupt:      cfg.OnInterrupt,
-		onStateChange:    cfg.OnStateChange,
-		onDebugLog:       cfg.OnDebugLog,
-		state:            constants.StateIdle,
+		cfg:               audioCfg,
+		recorder:          cfg.Recorder,
+		player:            cfg.Player,
+		vad:               cfg.VAD,
+		verifier:          verifier,
+		transcriber:       cfg.Transcriber,
+		matcher:           NewWakeWordMatcher(audioCfg.WakeWord, audioCfg.WakeWordAliases),
+		hangoverFrames:    hangover,
+		minSpeechRMS:      cfg.MinSpeechRMS,
+		followUpDuration:  followUp,
+		echoGuardDuration: cfg.EchoGuardDuration,
+		onCommand:         cfg.OnCommand,
+		onInterrupt:       cfg.OnInterrupt,
+		onStateChange:     cfg.OnStateChange,
+		onDebugLog:        cfg.OnDebugLog,
+		state:             constants.StateIdle,
 	}, nil
 }
 
@@ -260,7 +265,15 @@ func (p *VoicePipeline) State() constants.AgentState {
 func (p *VoicePipeline) SetState(next constants.AgentState) {
 	p.mu.Lock()
 	changed := p.state != next
+	wasSpeaking := p.state == constants.StateSpeaking
 	p.state = next
+	if next == constants.StateSpeaking || next == constants.StateThinking || next == constants.StateActing {
+		p.resetPending = true
+	}
+	if wasSpeaking && next != constants.StateSpeaking && p.echoGuardDuration > 0 {
+		p.resetPending = true
+		p.echoGuardUntil = time.Now().Add(p.echoGuardDuration)
+	}
 	cb := p.onStateChange
 	p.mu.Unlock()
 
@@ -287,6 +300,10 @@ func (p *VoicePipeline) IsMuted() bool {
 func (p *VoicePipeline) OpenFollowUpWindow() {
 	p.mu.Lock()
 	p.followUpUntil = time.Now().Add(p.followUpDuration)
+	if p.echoGuardDuration > 0 {
+		p.echoGuardUntil = time.Now().Add(p.echoGuardDuration)
+	}
+	p.resetPending = true
 	p.mu.Unlock()
 	p.SetState(constants.StateListening)
 	p.debugLog("follow_up_window_opened", "duration_ms", p.followUpDuration.Milliseconds())
@@ -352,8 +369,22 @@ func (p *VoicePipeline) flushRemaining(ctx context.Context) {
 	p.processSegment(ctx, pcm, fromSpeaking)
 }
 
+func (p *VoicePipeline) consumeResetAndCheckSkip() (reset bool, skip bool) {
+	p.mu.Lock()
+	reset = p.resetPending
+	p.resetPending = false
+	inEchoGuard := !p.echoGuardUntil.IsZero() && time.Now().Before(p.echoGuardUntil)
+	busy := p.state == constants.StateThinking || p.state == constants.StateActing
+	p.mu.Unlock()
+	return reset, inEchoGuard || busy
+}
+
 func (p *VoicePipeline) handleFrame(ctx context.Context, frame []byte) {
-	if p.IsMuted() {
+	reset, skip := p.consumeResetAndCheckSkip()
+	if reset && p.inSpeech {
+		p.flushSpeechBuffer()
+	}
+	if p.IsMuted() || skip {
 		if p.inSpeech {
 			p.flushSpeechBuffer()
 		}
