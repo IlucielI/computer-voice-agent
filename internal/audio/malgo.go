@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/gen2brain/malgo"
+	"github.com/hajimehoshi/go-mp3"
 
 	"github.com/IlucielI/computer-voice-agent/internal/constants"
 )
@@ -106,7 +108,7 @@ func NewMalgoPlayer() *MalgoPlayer {
 	}
 }
 
-// Play plays audioBytes (WAV container or raw S16LE PCM) and stops immediately when ctx is canceled.
+// Play plays audioBytes (WAV, MP3, or raw S16LE PCM) and stops immediately when ctx is canceled.
 func (p *MalgoPlayer) Play(ctx context.Context, audioBytes []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -115,7 +117,10 @@ func (p *MalgoPlayer) Play(ctx context.Context, audioBytes []byte) error {
 		return nil
 	}
 
-	pcm, sampleRate, channels, format := parseAudioPayload(audioBytes, p.defaultSampleRate, p.defaultChannels)
+	pcm, sampleRate, channels, format, err := parseAudioPayload(audioBytes, p.defaultSampleRate, p.defaultChannels)
+	if err != nil {
+		return err
+	}
 	if len(pcm) == 0 {
 		return nil
 	}
@@ -180,13 +185,21 @@ func (p *MalgoPlayer) Play(ctx context.Context, audioBytes []byte) error {
 	}
 }
 
-func parseAudioPayload(data []byte, defaultRate, defaultChannels uint32) (pcm []byte, sampleRate, channels uint32, format malgo.FormatType) {
+func parseAudioPayload(data []byte, defaultRate, defaultChannels uint32) (pcm []byte, sampleRate, channels uint32, format malgo.FormatType, err error) {
 	sampleRate = defaultRate
 	channels = defaultChannels
 	format = malgo.FormatS16
 
+	if isMP3Payload(data) {
+		pcm, rate, decodeErr := decodeMP3(data)
+		if decodeErr != nil {
+			return nil, 0, 0, format, decodeErr
+		}
+		return pcm, rate, 2, format, nil
+	}
+
 	if len(data) < 44 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
-		return data, sampleRate, channels, format
+		return data, sampleRate, channels, format, nil
 	}
 
 	pos := 12
@@ -206,7 +219,7 @@ func parseAudioPayload(data []byte, defaultRate, defaultChannels uint32) (pcm []
 			}
 		}
 		if chunkID == "data" {
-			return data[pos : pos+chunkSize], sampleRate, channels, format
+			return data[pos : pos+chunkSize], sampleRate, channels, format, nil
 		}
 		pos += chunkSize
 		if chunkSize%2 != 0 {
@@ -214,7 +227,30 @@ func parseAudioPayload(data []byte, defaultRate, defaultChannels uint32) (pcm []
 		}
 	}
 
-	return data, sampleRate, channels, format
+	return data, sampleRate, channels, format, nil
+}
+
+func isMP3Payload(data []byte) bool {
+	if len(data) >= 3 && string(data[:3]) == "ID3" {
+		return true
+	}
+	return len(data) >= 2 && data[0] == 0xFF && (data[1]&0xE0) == 0xE0
+}
+
+func decodeMP3(data []byte) ([]byte, uint32, error) {
+	dec, err := mp3.NewDecoder(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, fmt.Errorf("init mp3 decoder: %w", err)
+	}
+	pcm, err := io.ReadAll(dec)
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode mp3 stream: %w", err)
+	}
+	rate := dec.SampleRate()
+	if rate <= 0 || rate > 192000 {
+		rate = constants.AudioSampleRate
+	}
+	return pcm, uint32(rate), nil // #nosec G115 -- bounded in (0, 192000]
 }
 
 // EncodePCMToWAV wraps raw PCM bytes in a standard 44-byte RIFF/WAVE header.
