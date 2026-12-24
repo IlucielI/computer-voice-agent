@@ -354,9 +354,16 @@ func (p *VoicePipeline) handleFrame(ctx context.Context, frame []byte) {
 	}
 
 	if isSpeech {
+		if !p.inSpeech {
+			p.debugLog("vad speech started")
+		}
 		p.inSpeech = true
 		p.silenceFrames = 0
 		p.speechBuf = append(p.speechBuf, frame...)
+		if len(p.speechBuf) >= constants.DefaultMaxSpeechBytes {
+			pcm := p.flushSpeechBuffer()
+			p.processSegment(ctx, pcm, false)
+		}
 		return
 	}
 
@@ -391,9 +398,16 @@ func (p *VoicePipeline) handleSpeakingFrame(ctx context.Context, frame []byte, i
 	}
 
 	if isSpeech {
+		if !p.inSpeech {
+			p.debugLog("vad speech started")
+		}
 		p.inSpeech = true
 		p.silenceFrames = 0
 		p.speechBuf = append(p.speechBuf, frame...)
+		if len(p.speechBuf) >= constants.DefaultMaxSpeechBytes {
+			pcm := p.flushSpeechBuffer()
+			p.processSegment(ctx, pcm, false)
+		}
 		return
 	}
 
