@@ -27,7 +27,14 @@ func EnsurePulseAEC(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("list pulse modules: %w", err)
 	}
 	if !strings.Contains(string(out), "module-echo-cancel") {
-		loadOut, loadErr := exec.CommandContext(cmdCtx, "pactl", "load-module", "module-echo-cancel", "aec_method=webrtc").CombinedOutput()
+		args := []string{"load-module", "module-echo-cancel", "aec_method=webrtc"}
+		if src := defaultHardwareNode(cmdCtx, "get-default-source", "echo-cancel-source"); src != "" {
+			args = append(args, "source_master="+src)
+		}
+		if sink := defaultHardwareNode(cmdCtx, "get-default-sink", "echo-cancel-sink"); sink != "" {
+			args = append(args, "sink_master="+sink)
+		}
+		loadOut, loadErr := exec.CommandContext(cmdCtx, "pactl", args...).CombinedOutput()
 		if loadErr != nil {
 			return false, fmt.Errorf("load module-echo-cancel: %w (%s)", loadErr, strings.TrimSpace(string(loadOut)))
 		}
@@ -42,4 +49,16 @@ func EnsurePulseAEC(ctx context.Context) (bool, error) {
 		_ = exec.CommandContext(cmdCtx, "pactl", "set-default-sink", "echo-cancel-sink").Run()
 	}
 	return true, nil
+}
+
+func defaultHardwareNode(ctx context.Context, pactlCmd, echoCancelName string) string {
+	out, err := exec.CommandContext(ctx, "pactl", pactlCmd).Output()
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSpace(string(out))
+	if name == "" || name == echoCancelName || strings.HasSuffix(name, ".monitor") {
+		return ""
+	}
+	return name
 }
