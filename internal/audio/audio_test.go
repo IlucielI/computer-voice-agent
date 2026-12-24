@@ -529,3 +529,31 @@ func TestVoicePipeline_BargeInModes(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAudioPayload(t *testing.T) {
+	raw := []byte{1, 2, 3, 4}
+	pcm, rate, ch, _, err := parseAudioPayload(raw, 16000, 1)
+	if err != nil {
+		t.Fatalf("raw pcm unexpected error: %v", err)
+	}
+	if len(pcm) != 4 || rate != 16000 || ch != 1 {
+		t.Fatalf("unexpected raw pcm metadata: len=%d rate=%d ch=%d", len(pcm), rate, ch)
+	}
+
+	wav := EncodePCMToWAV([]byte{10, 20, 30, 40}, 24000, 1, 16)
+	pcm, rate, ch, _, err = parseAudioPayload(wav, 16000, 1)
+	if err != nil {
+		t.Fatalf("wav unexpected error: %v", err)
+	}
+	if len(pcm) != 4 || rate != 24000 || ch != 1 {
+		t.Fatalf("unexpected wav metadata: len=%d rate=%d ch=%d", len(pcm), rate, ch)
+	}
+
+	if !isMP3Payload([]byte{'I', 'D', '3', 0x03, 0x00}) || !isMP3Payload([]byte{0xFF, 0xFB, 0x90, 0x00}) {
+		t.Fatal("expected ID3 and MPEG frame sync to be detected as MP3")
+	}
+
+	if _, _, _, _, err := parseAudioPayload([]byte{'I', 'D', '3', 0x03}, 16000, 1); err == nil {
+		t.Fatal("expected error for truncated MP3 payload")
+	}
+}
